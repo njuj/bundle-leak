@@ -92,12 +92,23 @@ def jwt_claims(token: str) -> dict | None:
         data = base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
         claims = json.loads(data)
         return claims if isinstance(claims, dict) else None
-    except (IndexError, ValueError, binascii.Error, UnicodeDecodeError):
+    except (IndexError, ValueError, binascii.Error, UnicodeDecodeError, RecursionError):
         return None
 
 
 def _near(text: str, m: re.Match, pattern: str, radius: int = 600) -> re.Match | None:
     return re.search(pattern, text[max(0, m.start() - radius):m.end() + radius])
+
+
+_PUBLISHABLE = re.compile(r"(?:pk_(?:live|test)_|sb_publishable_|pk\.eyJ)[A-Za-z0-9_.-]{16,}")
+
+
+def publishable(value: str) -> bool:
+    """Keys made to be shipped to browsers: Stripe / Clerk publishable, Supabase publishable or anon, Mapbox pk."""
+    if _PUBLISHABLE.fullmatch(value):
+        return True
+    claims = jwt_claims(value) if value.startswith("eyJ") else None
+    return claims is not None and claims.get("role") == "anon"
 
 
 def _real(severity, title, detail=""):
@@ -143,6 +154,9 @@ def _google(m, text):
         return None
     if _near(text, m, r"authDomain|projectId|firebaseapp\.com|messagingSenderId|storageBucket"):
         return ("info", "Firebase web config", "public by design: what protects the data are the security rules")
+    if _near(text, m, r"maps\.googleapis\.com/maps/api/|google\.maps\.|[Mm]aps_?[Aa]pi_?[Kk]ey", 300):
+        return ("low", "Google Maps API key", "meant for the browser; safe only when restricted to your HTTP "
+                "referrers and the Maps APIs, which bundle-leak cannot check without using the key")
     return ("medium", "Google API key", "")
 
 
@@ -337,20 +351,19 @@ def _matches(rule: Rule, text: str, lower: str | None):
             re.compile(rule.prefilter.pattern, re.I).finditer(text)
     else:
         anchors = rule.prefilter.finditer(text)
-    seen = -1
+    # Overlapping windows are merged and searched once, so a bundle packed with anchors costs one pass over
+    # it, not one window per anchor.
+    lo = hi = -1
     for p in anchors:
-        if p.start() < seen:
-            continue                                  # inside the previous match
-        pos, end = max(0, p.start() - 45, seen), min(len(text), p.end() + rule.window)
-        while pos <= p.start():
-            m = rule.pattern.search(text, pos, end)
-            if not m or m.start() > p.start():
-                break
-            if p.start() < m.end():                   # the match that holds this anchor
-                seen = m.end()
-                yield m
-                break
-            pos = m.end() if m.end() > m.start() else m.start() + 1
+        start = max(0, p.start() - 45)
+        if start > hi >= 0:
+            yield from rule.pattern.finditer(text, lo, hi)
+            lo = -1
+        if lo < 0:
+            lo = start
+        hi = min(len(text), p.end() + rule.window)
+    if lo >= 0:
+        yield from rule.pattern.finditer(text, lo, hi)
 
 
 def scan(text: str) -> list[Hit]:

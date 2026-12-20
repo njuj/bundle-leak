@@ -26,6 +26,31 @@ class Location:
     mapped: str | None = None        # bundle position translated through its map: "src/x.ts:4:27"
 
 
+_FORMAT = "the provider's documented key format, with its fixed prefix"
+_CONTENT = "the file's content, not only its name, passed a check for that kind of file"
+# How sure each rule is that the thing is what the title says (not how bad it is: that is the severity).
+CONFIDENCE = {
+    **dict.fromkeys(["aws-access-key", "stripe-secret-key", "openai-api-key", "anthropic-api-key", "github-token",
+                     "supabase-secret-key", "sendgrid-api-key", "npm-token", "azure-storage-key", "slack-token",
+                     "slack-webhook", "discord-webhook", "huggingface-token", "groq-api-key", "xai-api-key",
+                     "replicate-token", "shopify-token", "mapbox-secret-token", "google-oauth-secret",
+                     "google-api-key"], ("high", _FORMAT)),
+    **dict.fromkeys(["telegram-bot-token", "mailgun-api-key", "twilio-api-key"],
+                    ("medium", "a key format with a short or generic prefix that other strings can share")),
+    "jwt": ("high", "a signed JWT whose claims decode; the claims decide the title"),
+    "private-key": ("high", "a PEM private-key header followed by key material"),
+    **dict.fromkeys(["database-url", "url-credentials"], ("high", "a URL with a password in its user-info part")),
+    "hardcoded-secret": ("low", "a secret-sounding name assigned a random-looking value"),
+    "public-env-secret": ("medium", "the variable's name; its value is not checked"),
+    "public-env-key": ("low", "the variable's name, or a publishable key format in its value"),
+    **dict.fromkeys(["env-file", "env-file-served", "git-exposed", "npmrc-served", "htpasswd-served",
+                     "compose-served", "archive-served", "ds-store-served"], ("high", _CONTENT)),
+    "source-map-exposed": ("high", "the map was read and parsed as a source map"),
+    "internal-host": ("medium", "a private address, or a host name that only resolves inside a network"),
+    "non-production-host": ("low", "a label such as staging or dev in the host name"),
+}
+
+
 @dataclass
 class Finding:
     rule: str
@@ -36,6 +61,8 @@ class Finding:
     advice: str
     locations: list[Location] = field(default_factory=list)
     key: str = ""                    # what makes two hits the same finding (never printed)
+    confidence: str = ""
+    basis: str = ""                  # why the rule matched
 
 
 @dataclass
@@ -63,6 +90,7 @@ class Report:
     errors: list[str] = field(default_factory=list)
     suppressed_library_hits: int = 0
     budget_hit: bool = False
+    limits_hit: list[str] = field(default_factory=list)    # any entry: the scan is incomplete
     requests: int = 0
     elapsed: float = 0.0
 
@@ -106,7 +134,7 @@ class Scanner:
     def _add(self, rule, title, severity, evidence, detail, advice, loc: Location, key: str):
         f = self._by_key.get(key)
         if f is None:
-            f = Finding(rule, title, severity, evidence, detail, advice, [], key)
+            f = Finding(rule, title, severity, evidence, detail, advice, [], key, *CONFIDENCE[rule])
             self._by_key[key] = f
             self.report.findings.append(f)
         elif RANK[severity] < RANK[f.severity]:
@@ -145,9 +173,12 @@ class Scanner:
         for var in env.find(text):
             if library and not self.include_libraries:
                 continue
-            if var.value is not None or var.name not in self.report.env:
-                self.report.env[var.name] = var.value
             kind = env.classify(var.name)
+            if var.value is not None or var.name not in self.report.env:
+                value = var.value
+                if value is not None and not self.show_secrets and (kind or detectors.scan(value)):
+                    value = redact(value)
+                self.report.env[var.name] = value
             if kind:
                 line, col = lines.at(var.start)
                 shown = var.name if var.value is None else \
@@ -157,6 +188,10 @@ class Scanner:
                               "high", shown, "every NEXT_PUBLIC_ / VITE_ / REACT_APP_ variable is copied into the "
                               "bundle at build time", "Drop the public prefix, rotate the value and use it from "
                               "server code only.", Location(asset, line + 1, col + 1, source), f"env|{var.name}")
+                elif var.value is not None and detectors.publishable(var.value):
+                    self._add("public-env-key", f"Publishable key in a public variable: {var.name}", "info", shown,
+                              "this key format is made to be shipped to browsers", "Nothing to do.",
+                              Location(asset, line + 1, col + 1, source), f"env|{var.name}")
                 else:
                     self._add("public-env-key", f"API key shipped through a public variable: {var.name}", "low",
                               shown, "fine for publishable / browser keys, a leak for anything else",
@@ -164,8 +199,9 @@ class Scanner:
                               Location(asset, line + 1, col + 1, source), f"env|{var.name}")
         if not library:
             for url, host in surface.hosts(text):
+                example = url if self.show_secrets else _redact_in(re.sub(r"//[^/?#]*@", "//", url, count=1))
                 rec = self.report.hosts.setdefault(host, {"kind": surface.host_kind(host), "service": surface.baas(host),
-                                                          "count": 0, "example": url, "where": asset})
+                                                          "count": 0, "example": example, "where": asset})
                 rec["count"] += 1
             self.report.api_paths.update(surface.api_paths(text))
 
@@ -175,6 +211,9 @@ class Scanner:
         readable = [s for s in app if s.content]
         notable = [s.path for s in app if _NOTABLE.search(s.path)][:8]
         self.report.maps.append(MapInfo(map_url, bundle, how, len(sources), len(app), len(readable), notable))
+        if sm.dropped:
+            self.report.limits_hit.append(f"{map_url}: {sm.dropped:,} sources past the first "
+                                          f"{sourcemap.MAX_SOURCES:,} not read")
         for s in sources:
             if s.content and (not s.library or self.include_libraries):
                 self.scan_text(s.content, map_url, source=s.path, library=s.library)
@@ -237,7 +276,9 @@ class Scanner:
                           "from it.", Location(rel + "/HEAD", 1, 1), f"exposed|git|{rel}")
             dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
             for name in sorted(filenames):
-                files.append(Path(dirpath, name))
+                path = Path(dirpath, name)
+                if path.is_file():                           # not a FIFO or device: reading one never ends
+                    files.append(path)
         maps_done: set[Path] = set()
         for path in files:
             rel = path.relative_to(root).as_posix()
@@ -283,7 +324,8 @@ class Scanner:
 
     def _exposed_file(self, path: Path, rel: str):
         try:
-            body = path.read_bytes()[:1 << 20]
+            with path.open("rb") as f:
+                body = f.read(1 << 20)
         except OSError as e:
             self.report.errors.append(f"{rel}: {e.strerror or e}")
             return
@@ -327,9 +369,13 @@ class Scanner:
                     return sourcemap.parse(inline), None, "inline"
                 except ValueError:
                     return None, None, ""
-            if re.match(r"^[a-z][a-z0-9+.-]*://", ref, re.I):
+            if re.match(r"^[a-z][a-z0-9+.-]*:", ref, re.I):
                 return None, None, ""                    # an absolute URL: not in this folder
-            candidate = (js_path.parent / ref.split("?")[0]).resolve()
+            ref = ref.split("?")[0]
+            candidate = ((root / ref.lstrip("/")) if ref.startswith("/") else (js_path.parent / ref)).resolve()
+            if not candidate.is_relative_to(root):
+                self.report.errors.append(f"{_rel(js_path, root)}: source map {ref} is outside the folder, not read")
+                return None, None, ""
         else:
             candidate, how = js_path.with_name(js_path.name + ".map").resolve(), "hidden"
         if candidate.is_file():
@@ -348,11 +394,12 @@ class Scanner:
 
     def scan_url(self, url: str, scope: str = "site", max_requests: int = 400, probe_maps: bool = True,
                  concurrency: int = 4, timeout: float = 15.0, headers: dict | None = None,
-                 probe_files: bool = True) -> Report:
+                 probe_files: bool = True, max_time: float | None = 300.0) -> Report:
         started = time.perf_counter()
         self.report = Report(url, "url")
         self._by_key = {}
-        fetcher = Fetcher(Scope(url, scope), max_requests=max_requests, timeout=timeout, headers=headers)
+        fetcher = Fetcher(Scope(url, scope), max_requests=max_requests, timeout=timeout, headers=headers,
+                          max_time=max_time)
         first = fetcher.get(url)
         if first is None or not first.ok:
             self.report.errors.append(f"{url}: {first.error if first else 'out of scope'}")
@@ -368,12 +415,13 @@ class Scanner:
             for i, body in enumerate(inline, 1):
                 self.scan_text(body, f"{first.url} (inline script #{i})")
                 scripts += discover.chunks(body, first.url, first.url)
-            self.scan_text(re.sub(r"<script\b[^>]*>.*?</script>", " ", html, flags=re.S | re.I), first.url)
+            self.scan_text(_blank_scripts(html), first.url)
         else:
             scripts.append(first.url)
         seen: set[str] = set()
         wave = scripts
-        with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
+        workers = max(1, concurrency)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
             while wave:
                 todo = []
                 for s in wave:
@@ -385,21 +433,25 @@ class Scanner:
                         self.report.third_party.append(key)
                         continue
                     todo.append(key)
-                results = list(pool.map(lambda u: (u, self._fetch_script(fetcher, u, probe_maps)), todo))
                 wave = []
-                for u, got in results:
-                    if got is None:
-                        continue
-                    js, final, sm, map_url, how = got
-                    self.report.assets.append((final, "js", len(js)))
-                    if sm is not None:
-                        self.scan_map(sm, map_url, final, how)
-                    self.scan_text(js, final, sm)
-                    wave += discover.chunks(js, final, page_url)
+                for i in range(0, len(todo), workers):       # a few bodies in memory at a time, not the whole wave
+                    for got in pool.map(lambda u: self._fetch_script(fetcher, u, probe_maps), todo[i:i + workers]):
+                        if got is None:
+                            continue
+                        js, final, sm, map_url, how = got
+                        self.report.assets.append((final, "js", len(js)))
+                        if sm is not None:
+                            self.scan_map(sm, map_url, final, how)
+                        self.scan_text(js, final, sm)
+                        wave += discover.chunks(js, final, page_url)
             if probe_files:
                 self._probe_files(fetcher, page_url, pool, seen)
-        self.report.third_party = sorted(set(self.report.third_party))
+        self.report.third_party = sorted({u if self.show_secrets else _redact_in(u) for u in self.report.third_party})
         self.report.budget_hit = fetcher.budget_hit
+        if fetcher.budget_hit:
+            self.report.limits_hit.append(f"request budget (--max-requests {max_requests})")
+        if fetcher.time_hit:
+            self.report.limits_hit.append(f"time limit (--max-time {max_time:g})")
         self.report.requests = fetcher.requests
         self._summarise()
         self.report.elapsed = time.perf_counter() - started
@@ -447,6 +499,30 @@ class Scanner:
                 except ValueError:
                     sm = None
         return js, r.url, sm, map_url if sm else None, how
+
+
+_SCRIPT = re.compile(r"<script\b", re.I)
+_SCRIPT_END = re.compile(r"</script\s*>", re.I)
+
+
+def _blank_scripts(html: str) -> str:
+    """The page with every script body blanked (they are scanned on their own); offsets and tags stay."""
+    out, pos = [], 0
+    while m := _SCRIPT.search(html, pos):
+        gt = html.find(">", m.end())
+        end = _SCRIPT_END.search(html, gt) if gt >= 0 else None
+        if end is None:
+            break
+        out += [html[pos:gt + 1], re.sub(r"[^\n]", " ", html[gt + 1:end.start()])]
+        pos = end.start()
+    out.append(html[pos:])
+    return "".join(out)
+
+
+def _redact_in(text: str) -> str:
+    for h in reversed(detectors.scan(text)):
+        text = text[:h.start] + redact(h.secret) + text[h.end:]
+    return text
 
 
 def _rel(path: Path, root: Path) -> str:
