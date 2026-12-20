@@ -154,7 +154,8 @@ def _google(m, text):
         return None
     if _near(text, m, r"authDomain|projectId|firebaseapp\.com|messagingSenderId|storageBucket"):
         return ("info", "Firebase web config", "public by design: what protects the data are the security rules")
-    if _near(text, m, r"maps\.googleapis\.com/maps/api/|google\.maps\.|[Mm]aps_?[Aa]pi_?[Kk]ey", 300):
+    if re.search(r"maps\.googleapis\.com/maps/api/|google\.maps\.|[Mm]aps_?[Aa]pi_?[Kk]ey",
+                 text[max(0, m.start() - 120):m.start()]):
         return ("low", "Google Maps API key", "meant for the browser; safe only when restricted to your HTTP "
                 "referrers and the Maps APIs, which bundle-leak cannot check without using the key")
     return ("medium", "Google API key", "")
@@ -210,7 +211,7 @@ def _credentials(kind):
 
 _SECRET_WORD = r"(?:secret|private[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|password|passwd)"
 _SECRETISH_NAME = re.compile(
-    r"(?i)(?<![A-Za-z0-9_$])([A-Za-z0-9_-]{0,40}?" + _SECRET_WORD + r"[A-Za-z0-9_-]{0,40})"
+    r"(?i)(?<![A-Za-z0-9_$-])([A-Za-z0-9_-]{0,40}?" + _SECRET_WORD + r"[A-Za-z0-9_-]{0,40})"
     r"[\"']?\s*[:=]\s*[\"']([^\"'\s\\]{12,200})[\"']")
 
 

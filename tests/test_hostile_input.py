@@ -13,12 +13,13 @@ import time
 import tracemalloc
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import fakes as F
 from webfixture import Site, source_map, vlq
 from bundleleak import detectors, env, exposed, scan, sourcemap
 from bundleleak.cli import main, render, to_json
-from bundleleak.fetch import Scope
+from bundleleak.fetch import Fetcher, Scope
 from bundleleak.scan import Scanner
 
 INDEX = '<!doctype html><script src="/a.js"></script>'
@@ -89,6 +90,41 @@ class HostileServer(unittest.TestCase):
         r = Scanner().scan_url(site.url + "/", probe_files=False, timeout=0.5)    # each answer: 4 x 0.5 s
         self.assertLess(time.monotonic() - started, 10)
         self.assertIn(f"{site.url}/a.js: no complete answer within 2 s", r.errors)
+        self.assertIn(f"{site.url}/a.js: no complete answer within 2 s", r.limits_hit)
+
+    def test_slow_headers_and_redirect_bodies_are_cut_off(self):
+        def slow(head: bytes, each: bytes):
+            def handler(req):
+                try:
+                    req.wfile.write(head)
+                    for _ in range(40):
+                        req.wfile.write(each)
+                        req.wfile.flush()
+                        time.sleep(0.3)
+                except OSError:
+                    pass
+                req.close_connection = True
+            return handler
+        site = self.serve({"/": '<!doctype html><script src="/a.js"></script><script src="/b.js"></script>',
+                           "/a.js": slow(b"HTTP/1.1 200 OK\r\n", b"X-A: y\r\n"),
+                           "/b.js": slow(b"HTTP/1.1 302 Found\r\nLocation: /c.js\r\nContent-Length: 1000\r\n\r\n", b" "),
+                           "/c.js": "var c=1;"})
+        started = time.monotonic()
+        r = Scanner().scan_url(site.url + "/", probe_files=False, probe_maps=False, timeout=0.5)
+        self.assertLess(time.monotonic() - started, 6)
+        self.assertIn(f"{site.url}/a.js: no complete answer within 2 s", r.errors)
+        self.assertEqual([a[0] for a in r.assets if a[1] == "js"], [f"{site.url}/c.js"])
+
+    def test_a_long_answer_is_marked_as_read_in_part(self):
+        site = self.serve({"/a.js": "var a='" + "x" * 5000 + "';"})
+        fetcher = Fetcher(Scope(site.url + "/"), max_bytes=1000)
+        self.assertTrue(fetcher.get(site.url + "/a.js").truncated)
+        self.assertEqual(fetcher.cut, [f"{site.url}/a.js: only the first {1000 / 1048576:g} MB read"])
+
+    def test_no_time_left_says_so(self):
+        site = self.serve({})
+        r = Scanner().scan_url(site.url + "/", max_time=0)
+        self.assertEqual((r.errors, r.limits_hit), ([f"{site.url}/: time limit reached"], ["time limit (--max-time 0)"]))
 
     def test_max_time_ends_the_scan_and_says_so(self):
         site = self.serve({"/a.js": drip(0.25, 60)})
@@ -101,10 +137,13 @@ class HostileServer(unittest.TestCase):
     def test_scope_any_stays_out_of_internal_addresses(self):
         scope = Scope("https://shop.example.com/", "any")
         for url in ("http://169.254.169.254/latest/meta-data/", "http://127.0.0.1:8080/x.js", "http://10.0.0.5/x.js",
-                    "http://[::1]/x.js", "http://localhost/x.js", "http://metadata.google.internal/x.js"):
+                    "http://[::1]/x.js", "http://localhost/x.js", "http://metadata.google.internal/x.js",
+                    "http://0.0.0.0/x.js", "http://[::]/x.js", "http://2130706433/x.js", "http://2852039166/x.js",
+                    "http://127.1/x.js", "http://0177.0.0.1/x.js", "http://0x7f.1/x.js", "http://100.100.100.200/x.js"):
             with self.subTest(url):
                 self.assertFalse(scope.allows(url))
         self.assertTrue(scope.allows("https://cdn.example.net/x.js"))
+        self.assertTrue(scope.allows("http://8.8.8.8/x.js"))
         self.assertTrue(Scope("http://127.0.0.1:8000/", "any").allows("http://127.0.0.1:9000/x.js"))
 
     def test_redirect_to_a_file_url_is_not_followed(self):
@@ -136,6 +175,7 @@ class HostileMaps(unittest.TestCase):
     def test_wrong_field_types_are_skipped(self):
         for data in ({"sections": [{"offset": [1], "map": {"sources": ["a.ts"], "mappings": ""}}]},
                      {"sections": [{"offset": {"line": []}, "map": {"sources": [], "mappings": ""}}]},
+                     {"sections": [{"offset": {"line": float("inf")}, "map": {"sources": [], "mappings": ""}}]},
                      {"sources": ["a"], "mappings": "", "sourceRoot": 5},
                      {"sources": [5, {"x": 1}, "b.ts"], "mappings": "", "sourcesContent": "nope"}):
             with self.subTest(data):
@@ -162,7 +202,10 @@ class HostileMaps(unittest.TestCase):
         self.assertEqual(sm.lookup([(0, 0)])[(0, 0)][0].path, "src/a.ts")
         for _ in range(10):
             inner = {"version": 3, "sections": [{"offset": {"line": 0, "column": 0}, "map": inner}]}
-        self.assertEqual(sourcemap.parse(json.dumps(inner)).all_sources(), [])     # nested deeper than 8
+        sm = sourcemap.parse(json.dumps(inner))
+        self.assertEqual((sm.all_sources(), sm.too_deep), ([], 1))                 # nested deeper than 8
+        root = folder(self, {"a.js.map": json.dumps(inner)})
+        self.assertEqual(Scanner().scan_dir(root).limits_hit, ["a.js.map: 1 index map(s) nested more than 8 deep not read"])
 
     def test_source_count_is_capped_and_reported(self):
         n = sourcemap.MAX_SOURCES + 5000
@@ -191,6 +234,12 @@ class HostileBundles(unittest.TestCase):
         hits = detectors.scan(text)
         self.assertLess(time.monotonic() - started, 10)
         self.assertEqual([(h.rule, h.secret) for h in hits], [("jwt", jwt)])
+
+    def test_dashes_around_a_secret_word_cost_one_pass(self):
+        text = ("-secret" + "-" * 33) * (MB // 40)
+        started = time.monotonic()
+        self.assertEqual(detectors.scan(text), [])
+        self.assertLess(time.monotonic() - started, 5)
 
     def test_deeply_nested_jwt_claims_are_not_claims(self):
         payload = base64.urlsafe_b64encode(b'{"a":' + b"[" * 100_000 + b"]" * 100_000 + b"}").decode().rstrip("=")
@@ -229,6 +278,25 @@ class BuildFolder(unittest.TestCase):
         r = Scanner().scan_dir(root)
         self.assertEqual((r.maps, r.findings), ([], []))
         self.assertIn(f"a.js: source map {ref} is outside the folder, not read", r.errors)
+
+    @unittest.skipUnless(os.name == "nt", "UNC paths are a Windows thing")
+    def test_unc_map_reference_is_not_resolved(self):
+        root = folder(self, {"a.js": "var a=1;\n//# sourceMappingURL=\\\\198.51.100.1\\share\\a.js.map\n"})
+        resolve = Path.resolve
+
+        def no_unc(self, *args, **kwargs):
+            if str(self).startswith("\\\\198.51.100.1"):
+                raise AssertionError(f"resolved {self}")
+            return resolve(self, *args, **kwargs)
+        with mock.patch.object(Path, "resolve", no_unc):
+            r = Scanner().scan_dir(root)
+        self.assertEqual(r.errors, ["a.js: source map \\\\198.51.100.1\\share\\a.js.map is outside the folder, not read"])
+
+    def test_large_build_file_is_named_as_not_read(self):
+        root = folder(self, {})
+        with open(root / "big.js", "wb") as f:
+            f.truncate(51 * MB)
+        self.assertEqual(Scanner().scan_dir(root).limits_hit, ["big.js: larger than 50 MB, not read"])
 
     def test_root_relative_map_reference(self):
         root = folder(self, {"assets/a.js": "var a=1;\n//# sourceMappingURL=/assets/a.js.map\n",
@@ -330,6 +398,8 @@ class PublicByDesign(unittest.TestCase):
         self.assertEqual(self.scan(f's.src="https://maps.googleapis.com/maps/api/js?key={key}&callback=init";'),
                          {("google-api-key", "low", "Google Maps API key")})
         self.assertEqual(self.scan(f'const k="{key}";'), {("google-api-key", "medium", "Google API key")})
+        self.assertEqual(self.scan(f'const k="{key}";' + " " * 50 + 'load("https://maps.googleapis.com/maps/api/js");'),
+                         {("google-api-key", "medium", "Google API key")})
 
     def test_key_in_a_script_tag_is_found_and_redacted(self):
         key = F.google_api_key()

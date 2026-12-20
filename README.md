@@ -69,7 +69,7 @@ That is the build output of a typical AI-built app (`python examples/make_demo.p
 | | |
 |---|---|
 | **Secret keys** (28 rules) | Supabase `service_role` JWTs and `sb_secret_` keys, OpenAI, Anthropic, AWS key pairs, Stripe / Clerk live and test secrets, GitHub, npm, SendGrid, Slack tokens and webhooks, Discord webhooks, Telegram bots, Hugging Face, Groq, xAI, Replicate, Shopify, Mapbox secret tokens, Google OAuth secrets, Mailgun, Twilio, Azure Storage connection strings, private keys (only with key material), database URLs and URLs with passwords, plus generic `password = "…"` assignments when the value is random-looking |
-| **Public-by-design keys** | Firebase web config, Supabase anon keys, Stripe / Clerk and Supabase publishable keys and Mapbox public tokens are recognised and *not* raised as leaks, also when they sit in a `VITE_`-style variable (`info`). A Google key that loads Maps is `low` and labelled as a browser key: it is safe only when restricted to your referrers, which bundle-leak cannot check without using the key. Any other Google API key is `medium` |
+| **Public-by-design keys** | Firebase web config, Supabase anon keys, Stripe / Clerk and Supabase publishable keys and Mapbox public tokens are recognised and *not* raised as leaks, also when they sit in a `VITE_`-style variable (`info`). A Google key right after the code that loads Maps is `low` and labelled as a browser key: it is safe only when restricted to your referrers, which bundle-leak cannot check without using the key. Any other Google API key is `medium` |
 | **Public env vars** | every `NEXT_PUBLIC_` / `VITE_` / `REACT_APP_` / `EXPO_PUBLIC_` … variable in the bundle, and an alarm when its *name* says secret (`VITE_SUPABASE_SERVICE_ROLE_KEY`, `NEXT_PUBLIC_DATABASE_URL`) |
 | **Source maps** | declared, inline (`data:`), sent in a `SourceMap` header, or *hidden* (served but not referenced). The original files inside them are scanned too, `node_modules` excluded |
 | **Files a deploy should never serve** | `/.env` (and `.env.local`, `.env.production` …), `/.git/HEAD` and `/.git/config`, `.npmrc`, `.htpasswd`, `docker-compose.yml`, `backup.zip`-style archives and `.DS_Store`, at the site root and in the app's folder. Each is recognised by its **content**, so an SPA that answers every path with its `index.html`, or a host that sends 200 "Not Found", never produces one. A served `.env` is reported with its variable *names* only, and its secrets go through the same detectors as the bundles |
@@ -79,8 +79,8 @@ That is the build output of a typical AI-built app (`python examples/make_demo.p
 
 * It fetches the page, its `<script>` and `modulepreload` files, then every chunk those scripts can load. Lazy chunks never appear in the HTML, so it reads them out of the JavaScript statically: ES `import()`, Vite's `__vite__mapDeps` lists, the Next.js build manifest, and webpack's runtime chunk table (`"static/chunks/"+e+"."+{42:"abcd…"}[e]+".js"`), rebuilt into real URLs. Nothing is executed.
 * **Polite by construction.** It only sends GET requests, only on the same site by default (`--scope`), within a request budget (400 by default), with every body capped (also after gzip). Redirects are followed only while they stay in scope. The User-Agent says what it is. A host that answers every path with its `index.html` (most SPA hosts do) is recognised, so a guessed `.map` URL never produces a false "exposed".
-* **Bounded in time.** A read waits at most `--timeout` (15 s) and a whole answer at most four times that, so a server that drips a byte at a time cannot hold the scan. After `--max-time` (300 s) nothing new is fetched and the report says it is incomplete.
-* Even with `--scope any`, a page or a redirect never sends it to loopback, private or link-local addresses (a cloud metadata endpoint, `*.internal`), unless the scan started on one.
+* **Bounded in time.** A read waits at most `--timeout` (15 s) and a whole answer at most four times that, so a server that drips a byte at a time (in the status line, the headers, the body or a redirect) cannot hold the scan. After `--max-time` (300 s) nothing new is fetched and the report says it is incomplete.
+* Even with `--scope any`, a page or a redirect never sends it to loopback, private, link-local, shared or unspecified addresses (a cloud metadata endpoint, `*.internal`, `0.0.0.0`), in any spelling (`2130706433`, `127.1`, `0x7f.1`), unless the scan started on one.
 * **17 extra requests, by default.** After the bundles it asks for the well-known files above (one GET each, in the request budget). `--no-file-probe` turns that off.
 * Third-party scripts (CDNs, analytics) are listed but never fetched.
 
@@ -132,8 +132,8 @@ files themselves (a `.git` folder or an `.npmrc` inside `dist/`).
 
 | Check | Result |
 |---|---|
-| unit, end-to-end and CLI tests | **99** (plus 2 real-build tests in CI; one more needs FIFOs, so it runs on Linux and macOS) |
-| hostile servers, maps, bundles and build folders ([`tests/test_hostile_input.py`](tests/test_hostile_input.py)): broken HTTP, a server that drips, decompression bombs, deep and forged source maps, bundles packed with key prefixes, terminal escapes | every one bounded and reported, none crashes the scan; 27 of these 31 tests fail on 0.2.0, the other 4 pin behaviour it already had or need FIFOs |
+| unit, end-to-end and CLI tests | **105** (plus 2 real-build tests in CI; one more needs FIFOs, so it runs on Linux and macOS, and one needs Windows paths) |
+| hostile servers, maps, bundles and build folders ([`tests/test_hostile_input.py`](tests/test_hostile_input.py)): broken HTTP, a server that drips, decompression bombs, deep and forged source maps, bundles packed with key prefixes, terminal escapes | every one bounded and reported, none crashes the scan; 33 of these 37 tests fail on 0.2.0, the other 4 pin behaviour it already had or need FIFOs |
 | exposed files: a live site with `.env`, `.git` and a backup zip; an SPA that answers everything with 200; a host that answers everything with 200 "Not Found"; Python's own `http.server` serving the demo build | every real file found, nothing reported on the fallback hosts, nothing requested with `--no-file-probe` |
 | live-site tests against a local server that behaves like production hosting: a Vite app with declared and hidden maps, gzip, a redirect off-site, an SPA fallback; and a Next.js app with webpack chunks and a build manifest | every key found, every chunk discovered, nothing fetched off-site, no file fetched twice |
 | **a real production build**: esbuild bundles, splits, minifies and writes source maps, in CI | keys found in the output and traced back to `src/admin.js:1` and `src/main.js:2` |
@@ -210,8 +210,8 @@ bundle-leak never sends a key anywhere to test it, so "high" means the format is
   | a file in a build folder | 50 MB; a probed file (`backup.zip`, `.DS_Store` …) is read up to its first 1 MB |
   | sources in one source map | 100,000 (index maps nested deeper than 8 are not read) |
 
-  A limit that is hit is listed in the report as `limit reached, the scan is incomplete` and in the JSON `limits_hit`, with `complete: false`.
-* **Build folders.** Only regular files are read (a FIFO or device named `app.js` is skipped). A `sourceMappingURL` that points outside the folder is not read: that map is not part of the deploy. A root-relative one (`/assets/app.js.map`) is looked up in the folder.
+  A limit that is hit (the request budget, `--max-time`, an answer cut at 25 MB or at its time limit, a build file over 50 MB, sources past 100,000, index maps nested past 8) is listed in the report as `limit reached, the scan is incomplete` and in the JSON `limits_hit`, with `complete: false`. The exit code follows the findings either way: if a partial scan should fail your CI, check `complete`.
+* **Build folders.** Only regular files are read (a FIFO or device named `app.js` is skipped). A `sourceMappingURL` that points outside the folder is not read, and not even looked up (on Windows, looking up `\\host\share\x.map` would contact that host): that map is not part of the deploy. A root-relative one (`/assets/app.js.map`) is looked up in the folder.
 
 ## Limits, plainly
 
@@ -222,6 +222,7 @@ bundle-leak never sends a key anywhere to test it, so "high" means the format is
 * A finding means the secret is public **now**. Removing it from the next build does not undo that, so rotate it.
 * Scope is checked on host names, not on the addresses they resolve to: a public name that points at a private address is fetched like any other host in scope.
 * An answer shorter than its `Content-Length` is read as it is, without a note.
+* The TLS handshake is bounded by `--timeout` per read, not by the whole-answer limit.
 * The HTML of a page is read with Python's `html.parser`. On Python 3.12.10 it is very slow on some malformed pages (16 KB of repeated `<a ` took 9.8 s); 3.14.10 and 3.15.3 read the same page in 0.01 s. Run it on a current Python patch release.
 
 ## Use responsibly

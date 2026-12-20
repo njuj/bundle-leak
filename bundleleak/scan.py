@@ -214,6 +214,9 @@ class Scanner:
         if sm.dropped:
             self.report.limits_hit.append(f"{map_url}: {sm.dropped:,} sources past the first "
                                           f"{sourcemap.MAX_SOURCES:,} not read")
+        if sm.too_deep:
+            self.report.limits_hit.append(f"{map_url}: {sm.too_deep:,} index map(s) nested more than 8 deep "
+                                          "not read")
         for s in sources:
             if s.content and (not s.library or self.include_libraries):
                 self.scan_text(s.content, map_url, source=s.path, library=s.library)
@@ -353,6 +356,7 @@ class Scanner:
         try:
             if path.stat().st_size > 50 * 1024 * 1024:
                 self.report.errors.append(f"{rel}: larger than 50 MB, skipped")
+                self.report.limits_hit.append(f"{rel}: larger than 50 MB, not read")
                 return None
             return path.read_bytes().decode("utf-8-sig", "replace")
         except OSError as e:
@@ -372,8 +376,10 @@ class Scanner:
             if re.match(r"^[a-z][a-z0-9+.-]*:", ref, re.I):
                 return None, None, ""                    # an absolute URL: not in this folder
             ref = ref.split("?")[0]
-            candidate = ((root / ref.lstrip("/")) if ref.startswith("/") else (js_path.parent / ref)).resolve()
-            if not candidate.is_relative_to(root):
+            # checked before resolve() too: on Windows resolving \\host\share\x.map would already reach that host
+            candidate = Path(os.path.normpath((root / ref.lstrip("/")) if ref.startswith("/") else
+                                              (js_path.parent / ref)))
+            if not candidate.is_relative_to(root) or not (candidate := candidate.resolve()).is_relative_to(root):
                 self.report.errors.append(f"{_rel(js_path, root)}: source map {ref} is outside the folder, not read")
                 return None, None, ""
         else:
@@ -402,7 +408,10 @@ class Scanner:
                           max_time=max_time)
         first = fetcher.get(url)
         if first is None or not first.ok:
-            self.report.errors.append(f"{url}: {first.error if first else 'out of scope'}")
+            why = first.error if first else "time limit reached" if fetcher.time_hit else "out of scope"
+            self.report.errors.append(f"{url}: {why}")
+            if fetcher.time_hit:
+                self.report.limits_hit.append(f"time limit (--max-time {max_time:g})")
             self.report.elapsed = time.perf_counter() - started
             return self.report
         page_url = first.url
@@ -447,6 +456,7 @@ class Scanner:
             if probe_files:
                 self._probe_files(fetcher, page_url, pool, seen)
         self.report.third_party = sorted({u if self.show_secrets else _redact_in(u) for u in self.report.third_party})
+        self.report.limits_hit += fetcher.cut
         self.report.budget_hit = fetcher.budget_hit
         if fetcher.budget_hit:
             self.report.limits_hit.append(f"request budget (--max-requests {max_requests})")

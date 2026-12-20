@@ -74,6 +74,7 @@ class SourceMap:
     mappings: str = ""
     sections: list[tuple[int, int, "SourceMap"]] = field(default_factory=list)   # (line, column, map)
     dropped: int = 0                  # sources past MAX_SOURCES, not read
+    too_deep: int = 0                 # index maps nested more than 8 deep, not read
 
     @property
     def has_content(self) -> bool:
@@ -146,9 +147,9 @@ def parse(text: str) -> SourceMap:
         raise ValueError(f"not JSON: {e.msg}") from None
     except RecursionError:
         raise ValueError("not JSON: nested too deeply") from None
-    room = [MAX_SOURCES]
+    room = [MAX_SOURCES, 0]
     sm = _from_json(data, room, 0)
-    sm.dropped = -room[0] if room[0] < 0 else 0
+    sm.dropped, sm.too_deep = max(0, -room[0]), room[1]
     return sm
 
 
@@ -157,7 +158,8 @@ def _from_json(data, room: list[int], depth: int) -> SourceMap:
         raise ValueError("not a source map object")
     if isinstance(data.get("sections"), list):
         if depth >= 8:
-            raise ValueError("index maps nested too deeply")
+            room[1] += 1
+            return SourceMap([])
         sections = []
         for s in data["sections"]:
             if isinstance(s, dict) and isinstance(s.get("map"), dict):
@@ -166,7 +168,7 @@ def _from_json(data, room: list[int], depth: int) -> SourceMap:
                 try:
                     line, col = int(off.get("line", 0)), int(off.get("column", 0))
                     sections.append((line, col, _from_json(s["map"], room, depth + 1)))
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     continue                             # a damaged section: the others still count
         sections.sort(key=lambda x: x[:2])
         return SourceMap([], sections=sections)
