@@ -13,8 +13,6 @@ from . import __version__
 from .detectors import RANK, SEVERITIES
 from .scan import Location, Report, Scanner, short
 
-ICON = {"critical": "✖", "high": "✖", "medium": "⚠", "low": "•", "info": "·"}
-ICON_ASCII = {"critical": "X", "high": "X", "medium": "!", "low": "*", "info": "-"}
 COLOR = {"critical": "1;31", "high": "31", "medium": "33", "low": "36", "info": "2"}
 SCHEMA_VERSION = 2
 
@@ -62,12 +60,12 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
-def _glyphs(stream) -> tuple[dict, str, str]:
+def _glyphs(stream) -> tuple[str, str]:
     try:
-        "✖⚠•·└→".encode(getattr(stream, "encoding", None) or "ascii")
-        return ICON, "└", "→"
+        "└→".encode(getattr(stream, "encoding", None) or "ascii")
+        return "└", "→"
     except (UnicodeEncodeError, LookupError):
-        return ICON_ASCII, "`-", "->"
+        return "`-", "->"
 
 
 def _where(loc: Location, target: str, arrow: str) -> str:
@@ -81,7 +79,7 @@ def _where(loc: Location, target: str, arrow: str) -> str:
 
 
 def render(reports: list[Report], min_sev: str, color: bool, stream) -> str:
-    icons, fix, arrow = _glyphs(stream)
+    fix, arrow = _glyphs(stream)
 
     def paint(text, code):
         return f"\033[{code}m{text}\033[0m" if color else text
@@ -99,7 +97,7 @@ def render(reports: list[Report], min_sev: str, color: bool, stream) -> str:
             out.append(paint(" FINDINGS", "1"))
             for f in shown:
                 sev = f.severity.upper()
-                out.append(f"  {paint(icons[f.severity] + ' ' + sev.ljust(8), COLOR[f.severity])} {clean(f.title)}")
+                out.append(f"  {paint(sev.ljust(8), COLOR[f.severity])}   {clean(f.title)}")
                 out.append(f"             {fix} {_where(f.locations[0], r.target, arrow)}")
                 for loc in f.locations[1:3]:
                     out.append(f"               {_where(loc, r.target, arrow)}")

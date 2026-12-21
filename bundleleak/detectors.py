@@ -53,7 +53,7 @@ class Rule:
     lowercase: bool = False          # run the prefilter on text.lower() (a case-insensitive anchor, fast)
 
 
-# ── helpers ───────────────────────────────────────────────────────────────────
+# helpers
 
 def entropy(s: str) -> float:
     if not s:
@@ -117,7 +117,7 @@ def _real(severity, title, detail=""):
     return check
 
 
-# ── provider-specific checks ──────────────────────────────────────────────────
+# provider-specific checks
 
 _AWS_SECRET = r"(?<![A-Za-z0-9/+])[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+=])"
 
@@ -231,7 +231,7 @@ def _assignment(m, text):
     return ("medium", f"Possible hard-coded secret in '{m.group(1)}'", "")
 
 
-# ── the rules ─────────────────────────────────────────────────────────────────
+# the rules
 
 _B = r"(?<![A-Za-z0-9_])"          # token boundary before
 _A = r"(?![A-Za-z0-9_])"           # and after

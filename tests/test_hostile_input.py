@@ -329,13 +329,13 @@ class Output(unittest.TestCase):
         js = ('const db="postgres://u\x1b]0;owned\x07:' + F.password() + '@h\u202eost.example";\n'
               '//# sourceMappingURL=a.js.map\n')
         root = folder(self, {"a.js": js, "a.js.map": json.dumps(
-            {"version": 3, "sources": ["src/config\x1b[2J\n  X CRITICAL fake.ts"],
+            {"version": 3, "sources": ["src/config\x1b[2J\n  CRITICAL   fake.ts"],
              "sourcesContent": ["const password = '" + F.password() + "'"], "mappings": ""})})
         out = render([Scanner().scan_dir(root)], "info", False, io.StringIO())
         for ch in ("\x1b", "\x07", "\u202e"):
             self.assertNotIn(ch, out)
         self.assertIn("\\x1b]0;owned\\x07", out)
-        self.assertFalse([line for line in out.splitlines() if line.lstrip().startswith("X CRITICAL fake")])
+        self.assertFalse([line for line in out.splitlines() if line.lstrip().startswith("CRITICAL   fake")])
 
     def test_json_holds_no_secret_unless_asked(self):
         key, pw = F.openai(), F.password()

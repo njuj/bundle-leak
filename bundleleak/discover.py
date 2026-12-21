@@ -61,7 +61,7 @@ def page(html: str, url: str) -> tuple[list[str], list[str]]:
         p.inline
 
 
-# ── chunk references inside JavaScript ────────────────────────────────────────
+# chunk references inside JavaScript
 
 _IMPORT = re.compile(r"""(?:\bimport\s*\(\s*|\bimport\s*|\bfrom\s*|\bimportScripts\s*\(\s*|\bnew\s+Worker\s*\(\s*|"""
                      r"""\bnew\s+URL\s*\(\s*)(["'`])([^"'`\s]{1,300}?\.m?js(?:\?[^"'`\s]*)?)\1""")

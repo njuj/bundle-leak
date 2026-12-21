@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.1
+
+### Output
+- The status symbols in the text report are gone; the severity word carries the level, and titles stay
+  in the same column. JSON and SARIF output are unchanged.
+
 ## 0.3.0
 
 ### Security

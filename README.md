@@ -14,34 +14,34 @@
 
 ```text
 $ bundle-leak examples/demo-dist
- bundle-leak v0.3.0  ·  demo-dist  ·  4 file(s), 1 KB  ·  1 source map(s)  ·  0.0s
+ bundle-leak v0.3.1  ·  demo-dist  ·  4 file(s), 1 KB  ·  1 source map(s)  ·  0.0s
 
  FINDINGS
-  ✖ CRITICAL Environment file inside the build output
+  CRITICAL   Environment file inside the build output
              └ .env
                .env   everything in the output folder is served to the public
                Delete it from the output, rotate every secret it holds, and fix the build step that copied it.
-  ✖ CRITICAL Live secret API key (Stripe / Clerk format)
+  CRITICAL   Live secret API key (Stripe / Clerk format)
              └ .env:2:19
                sk_live_wSWw…(40)…8lWx
                Revoke and rotate it now (it is public already), then move the call that needs it to a server.
-  ✖ CRITICAL OpenAI API key
+  CRITICAL   OpenAI API key
              └ assets/index-Bq3xK9.js:1:138  →  src/config.ts:1:14
                sk-proj-D9c_…(64)…JJra
                Anyone can spend on this account. Revoke and rotate it now (it is public already), then move the call that needs it to a server.
-  ✖ CRITICAL Supabase service_role key
+  CRITICAL   Supabase service_role key
              └ src/lib/supabase.ts:5:4  (inside assets/index-Bq3xK9.js.map)
                assets/index-Bq3xK9.js:1:260  →  src/lib/supabase.ts:5:3
                eyJh…(219)…nRA3   role=service_role · ref=qwhxkzlpmyrtvbnsdfga · iss=supabase
                A service_role key bypasses Row Level Security: anyone can read and write every table. Revoke and rotate it now (it is public already), then move the call that needs it to a server.
-  ⚠ MEDIUM   Source maps expose the original code of 2 file(s)
+  MEDIUM     Source maps expose the original code of 2 file(s)
              └ assets/index-Bq3xK9.js.map
                2 app file(s)   1 map(s): 1 declared · notable: src/config.ts, src/lib/supabase.ts
                Stop deploying .map files (or keep them behind auth / upload them to your error tracker and delete them from the build), e.g. Vite build.sourcemap: false, Next.js productionBrowserSourceMaps: false.
-  • LOW      API key shipped through a public variable: VITE_OPENAI_API_KEY
+  LOW        API key shipped through a public variable: VITE_OPENAI_API_KEY
              └ assets/index-Bq3xK9.js:1:117
                VITE_OPENAI_API_KEY = sk-proj-D9c_…(64)…JJra   fine for publishable / browser keys, a leak for anything else
-  • LOW      Internal hostnames or private IPs in the shipped code
+  LOW        Internal hostnames or private IPs in the shipped code
              └ assets/index-Bq3xK9.js
                10.0.4.12   they map your network for whoever reads the bundle
 
@@ -92,26 +92,26 @@ rsynced to the server, `.git` included. On a live site bundle-leak asks for thos
 ```text
 $ bundle-leak http://127.0.0.1:50804/
 
- bundle-leak v0.3.0  ·  http://127.0.0.1:50804/  ·  6 file(s), 75 KB  ·  19 request(s)  ·  0.1s
+ bundle-leak v0.3.1  ·  http://127.0.0.1:50804/  ·  6 file(s), 75 KB  ·  19 request(s)  ·  0.1s
 
  FINDINGS
-  ✖ CRITICAL Database URL with a password
+  CRITICAL   Database URL with a password
              └ .env.production:1:30
                postgres://shop:•••@db.internal   postgres://shop:•••@db.internal
                Change the password and keep connection strings on the server.
-  ✖ CRITICAL Environment file served to anyone
+  CRITICAL   Environment file served to anyone
              └ .env.production
                DATABASE_URL, STRIPE_SECRET_KEY, SESSION_SECRET, SMTP_HOST   anyone can download it from the site
                Remove it from the web root, rotate every secret it holds (it is public already), and fix the deploy step that copied it.
-  ✖ CRITICAL Live secret API key (Stripe / Clerk format)
+  CRITICAL   Live secret API key (Stripe / Clerk format)
              └ .env.production:2:19
                sk_live_fjkk…(40)…DV1v
                Revoke and rotate it now (it is public already), then move the call that needs it to a server.
-  ✖ HIGH     Archive of the site served
+  HIGH       Archive of the site served
              └ backup.zip
                76,124 bytes   anyone can download it from the site
                Delete it from the web root: archives like this usually hold the source and its config.
-  ✖ HIGH     Git repository served: source code and history can be downloaded
+  HIGH       Git repository served: source code and history can be downloaded
              └ .git/HEAD
                .git/config
                ref: refs/heads/main   anyone can download it from the site
