@@ -42,7 +42,8 @@ def source_map(file, sources, contents, lines) -> str:
 
 
 class Site:
-    """routes: {path: body | (status, headers, body)}. Unknown paths answer like an SPA host: 200 + index.html."""
+    """routes: {path: body | (status, headers, body) | handler(request)}. Unknown paths answer like an SPA host:
+    200 + index.html. A handler writes its own answer, however broken."""
 
     def __init__(self, routes: dict, spa_fallback: bool = True):
         self.routes, self.spa_fallback = routes, spa_fallback
@@ -53,6 +54,8 @@ class Site:
             def do_GET(self):
                 site.requests.append((self.path, self.headers.get("User-Agent", "")))
                 route = site.routes.get(self.path)
+                if callable(route):
+                    return route(self)
                 if route is None and site.spa_fallback:
                     route = (200, {"Content-Type": "text/html"}, site.routes.get("/", ""))
                 if route is None:

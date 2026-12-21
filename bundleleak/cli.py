@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -15,6 +16,15 @@ from .scan import Location, Report, Scanner, short
 ICON = {"critical": "✖", "high": "✖", "medium": "⚠", "low": "•", "info": "·"}
 ICON_ASCII = {"critical": "X", "high": "X", "medium": "!", "low": "*", "info": "-"}
 COLOR = {"critical": "1;31", "high": "31", "medium": "33", "low": "36", "info": "2"}
+SCHEMA_VERSION = 2
+
+# control characters and bidi overrides from a scanned site would act on the terminal (or fake a line)
+_UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]")
+
+
+def clean(text: str) -> str:
+    """Untrusted text made safe to print: control and bidi characters are shown escaped (\\x1b, \\u202e)."""
+    return _UNSAFE.sub(lambda m: f"\\x{ord(m[0]):02x}" if ord(m[0]) < 0x100 else f"\\u{ord(m[0]):04x}", text)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -42,7 +52,10 @@ def build_parser() -> argparse.ArgumentParser:
                      help="only fetch source maps the bundles declare (default: also try <bundle>.map)")
     web.add_argument("--header", action="append", default=[], metavar="'Name: value'",
                      help="extra request header, e.g. a cookie for a staging site you own (repeatable)")
-    web.add_argument("--timeout", type=float, default=15.0, metavar="SECONDS")
+    web.add_argument("--timeout", type=float, default=15.0, metavar="SECONDS",
+                     help="per read (default: 15); a whole response gets four times this")
+    web.add_argument("--max-time", type=float, default=300.0, metavar="SECONDS",
+                     help="stop fetching after this long and report what was read (default: 300)")
     web.add_argument("--concurrency", type=int, default=4, metavar="N")
     ap.add_argument("--no-color", action="store_true", help="disable ANSI colours")
     ap.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
@@ -58,13 +71,13 @@ def _glyphs(stream) -> tuple[dict, str, str]:
 
 
 def _where(loc: Location, target: str, arrow: str) -> str:
-    asset = short(loc.asset, target)
+    asset = clean(short(loc.asset, target))
     if loc.source:
-        return f"{loc.source}:{loc.line}:{loc.column}  (inside {asset})"
+        return f"{clean(loc.source)}:{loc.line}:{loc.column}  (inside {asset})"
     if loc.line == 1 and loc.column == 1 and not loc.mapped:
         return asset
     out = f"{asset}:{loc.line}:{loc.column}"
-    return out + (f"  {arrow}  {loc.mapped}" if loc.mapped else "")
+    return out + (f"  {arrow}  {clean(loc.mapped)}" if loc.mapped else "")
 
 
 def render(reports: list[Report], min_sev: str, color: bool, stream) -> str:
@@ -80,19 +93,20 @@ def render(reports: list[Report], min_sev: str, color: bool, stream) -> str:
         maps = f"  ·  {len(r.maps)} source map(s)" if r.maps else ""
         net = f"  ·  {r.requests} request(s)" if r.mode == "url" else ""
         out += [paint(f" bundle-leak v{__version__}", "1;36") +
-                paint(f"  ·  {r.target}  ·  {len(r.assets)} file(s), {size}{maps}{net}  ·  {r.elapsed:.1f}s", "2"), ""]
+                paint(f"  ·  {clean(r.target)}  ·  {len(r.assets)} file(s), {size}{maps}{net}  ·  {r.elapsed:.1f}s", "2"), ""]
         shown = [f for f in r.findings if RANK[f.severity] <= RANK[min_sev]]
         if shown:
             out.append(paint(" FINDINGS", "1"))
             for f in shown:
                 sev = f.severity.upper()
-                out.append(f"  {paint(icons[f.severity] + ' ' + sev.ljust(8), COLOR[f.severity])} {f.title}")
+                out.append(f"  {paint(icons[f.severity] + ' ' + sev.ljust(8), COLOR[f.severity])} {clean(f.title)}")
                 out.append(f"             {fix} {_where(f.locations[0], r.target, arrow)}")
                 for loc in f.locations[1:3]:
                     out.append(f"               {_where(loc, r.target, arrow)}")
                 if len(f.locations) > 3:
                     out.append(paint(f"               … and {len(f.locations) - 3} more place(s)", "2"))
-                out.append(f"               {f.evidence}" + (paint(f"   {f.detail}", "2") if f.detail else ""))
+                detail = paint(f"   {clean(f.detail)}", "2") if f.detail else ""
+                out.append(f"               {clean(f.evidence)}{detail}")
                 if RANK[f.severity] <= RANK["medium"]:
                     out.append(paint(f"               {f.advice}", "2"))
             out.append("")
@@ -102,30 +116,29 @@ def render(reports: list[Report], min_sev: str, color: bool, stream) -> str:
             out.append(paint(" PUBLIC ENV VARIABLES (in the bundle)", "1"))
             for name in sorted(r.env)[:40]:
                 value = r.env[name]
-                out.append(f"   {name}" + ("" if value is None else paint("  (value inlined)", "2")))
+                out.append(f"   {clean(name)}" + ("" if value is None else paint("  (value inlined)", "2")))
             out.append("")
         services = {h: v for h, v in r.hosts.items() if v["service"]}
         if services or r.api_paths:
             out.append(paint(" ATTACK SURFACE", "1"))
             for h, v in sorted(services.items())[:15]:
-                out.append(f"   {v['service']:<28} {h}")
+                out.append(f"   {v['service']:<28} {clean(h)}")
             for path, n in r.api_paths.most_common(12):
-                out.append(f"   {'API route':<28} {path}" + (paint(f"  ×{n}", "2") if n > 1 else ""))
+                out.append(f"   {'API route':<28} {clean(path)}" + (paint(f"  ×{n}", "2") if n > 1 else ""))
             out.append("")
         if r.third_party:
             out.append(paint(f" THIRD-PARTY SCRIPTS (not fetched: out of scope)", "1"))
-            out += [f"   {u}" for u in r.third_party[:10]]
+            out += [f"   {clean(u)}" for u in r.third_party[:10]]
             if len(r.third_party) > 10:
                 out.append(paint(f"   … and {len(r.third_party) - 10} more", "2"))
             out.append("")
         notes = []
         if r.suppressed_library_hits:
             notes.append(f"{r.suppressed_library_hits} hit(s) inside node_modules code hidden (--include-libraries)")
-        if r.budget_hit:
-            notes.append("request budget reached: raise --max-requests for a complete scan")
+        notes += [f"limit reached, the scan is incomplete: {n}" for n in r.limits_hit]
         notes += r.errors[:5]
         for n in notes:
-            out.append(paint(f" note: {n}", "2"))
+            out.append(paint(f" note: {clean(n)}", "2"))
         counts = {s: sum(1 for f in r.findings if f.severity == s) for s in SEVERITIES}
         summary = "  ·  ".join(f"{n} {s}" for s, n in counts.items() if n) or "clean"
         if out[-1]:
@@ -136,11 +149,12 @@ def render(reports: list[Report], min_sev: str, color: bool, stream) -> str:
 
 def to_json(r: Report) -> dict:
     return {
-        "version": __version__, "target": r.target, "mode": r.mode, "elapsed": round(r.elapsed, 3),
-        "requests": r.requests, "budget_hit": r.budget_hit,
+        "schema_version": SCHEMA_VERSION, "version": __version__, "target": r.target, "mode": r.mode,
+        "elapsed": round(r.elapsed, 3), "requests": r.requests, "budget_hit": r.budget_hit,
+        "complete": not r.limits_hit, "limits_hit": r.limits_hit,
         "assets": [{"where": w, "kind": k, "bytes": b} for w, k, b in r.assets],
         "findings": [{"rule": f.rule, "severity": f.severity, "title": f.title, "evidence": f.evidence,
-                      "detail": f.detail, "advice": f.advice,
+                      "detail": f.detail, "advice": f.advice, "confidence": f.confidence, "basis": f.basis,
                       "locations": [vars(loc) for loc in f.locations]} for f in r.findings],
         "env": r.env, "source_maps": [vars(m) for m in r.maps],
         "hosts": r.hosts, "api_paths": dict(r.api_paths.most_common()), "third_party": r.third_party,
@@ -160,7 +174,7 @@ def to_sarif(reports: list[Report]) -> dict:
                 results.append({
                     "ruleId": f.rule, "level": level[f.severity],
                     "message": {"text": f"{f.title}: {f.evidence}" + (f" ({f.detail})" if f.detail else "")},
-                    "properties": {"severity": f.severity},
+                    "properties": {"severity": f.severity, "confidence": f.confidence},
                     "locations": [{"physicalLocation": {
                         "artifactLocation": {"uri": (loc.source if loc.source else loc.asset)},
                         "region": region}}]})
@@ -186,11 +200,11 @@ def main(argv: list[str] | None = None) -> int:
         if target.startswith(("http://", "https://")):
             report = scanner.scan_url(target, scope=args.scope, max_requests=max(1, args.max_requests),
                                       probe_maps=not args.no_map_probe, probe_files=not args.no_file_probe,
-                                      concurrency=args.concurrency,
+                                      concurrency=args.concurrency, max_time=args.max_time,
                                       timeout=args.timeout, headers=headers)
             if not report.assets:
-                print(f"bundle-leak: could not fetch {target}: {'; '.join(report.errors) or 'nothing found'}",
-                      file=sys.stderr)
+                why = clean("; ".join(report.errors)) or "nothing found"
+                print(f"bundle-leak: could not fetch {clean(target)}: {why}", file=sys.stderr)
                 return 2
         elif Path(target).is_dir():
             report = scanner.scan_dir(Path(target))

@@ -29,6 +29,8 @@ def vlq_decode(segment: str) -> tuple[int, ...]:
         value += (digit & 31) << shift
         if digit & 32:
             shift += 5
+            if shift > 30:                          # values are 32-bit; a longer run only grows a bigint
+                raise ValueError("VLQ value out of range")
             continue
         values.append(-(value >> 1) if value & 1 else value >> 1)
         value = shift = 0
@@ -63,11 +65,16 @@ class Source:
     library: bool
 
 
+MAX_SOURCES = 100_000                 # per map, sections included; real apps have a few thousand
+
+
 @dataclass
 class SourceMap:
     sources: list[Source]
     mappings: str = ""
     sections: list[tuple[int, int, "SourceMap"]] = field(default_factory=list)   # (line, column, map)
+    dropped: int = 0                  # sources past MAX_SOURCES, not read
+    too_deep: int = 0                 # index maps nested more than 8 deep, not read
 
     @property
     def has_content(self) -> bool:
@@ -81,11 +88,16 @@ class SourceMap:
     def lookup(self, positions: list[tuple[int, int]]) -> dict[tuple[int, int], tuple[Source, int, int]]:
         """0-based (line, column) in the bundle -> (original source, 1-based line, 1-based column)."""
         if self.sections:
+            starts = [s[:2] for s in self.sections]
+            mine: dict[int, list[tuple[int, int]]] = {}
+            for p in positions:
+                i = bisect.bisect_right(starts, p) - 1
+                if i >= 0:
+                    mine.setdefault(i, []).append(p)
             out = {}
-            for i, (line, col, sub) in enumerate(self.sections):
-                nxt = self.sections[i + 1][:2] if i + 1 < len(self.sections) else (1 << 60, 0)
-                mine = [p for p in positions if (line, col) <= p < nxt]
-                rel = {(p[0] - line, p[1] - (col if p[0] == line else 0)): p for p in mine}
+            for i, ps in mine.items():
+                line, col, sub = self.sections[i]
+                rel = {(p[0] - line, p[1] - (col if p[0] == line else 0)): p for p in ps}
                 for r, hit in sub.lookup(list(rel)).items():
                     out[rel[r]] = hit
             return out
@@ -133,25 +145,46 @@ def parse(text: str) -> SourceMap:
         data = json.loads(text.lstrip(")]}'\n"))        # some servers prefix maps with an XSSI guard
     except json.JSONDecodeError as e:
         raise ValueError(f"not JSON: {e.msg}") from None
+    except RecursionError:
+        raise ValueError("not JSON: nested too deeply") from None
+    room = [MAX_SOURCES, 0]
+    sm = _from_json(data, room, 0)
+    sm.dropped, sm.too_deep = max(0, -room[0]), room[1]
+    return sm
+
+
+def _from_json(data, room: list[int], depth: int) -> SourceMap:
     if not isinstance(data, dict):
         raise ValueError("not a source map object")
     if isinstance(data.get("sections"), list):
+        if depth >= 8:
+            room[1] += 1
+            return SourceMap([])
         sections = []
         for s in data["sections"]:
             if isinstance(s, dict) and isinstance(s.get("map"), dict):
-                off = s.get("offset") or {}
-                sections.append((int(off.get("line", 0)), int(off.get("column", 0)), parse(json.dumps(s["map"]))))
+                off = s.get("offset")
+                off = off if isinstance(off, dict) else {}
+                try:
+                    line, col = int(off.get("line", 0)), int(off.get("column", 0))
+                    sections.append((line, col, _from_json(s["map"], room, depth + 1)))
+                except (TypeError, ValueError, OverflowError):
+                    continue                             # a damaged section: the others still count
+        sections.sort(key=lambda x: x[:2])
         return SourceMap([], sections=sections)
     sources = data.get("sources")
     if not isinstance(sources, list) or not isinstance(data.get("mappings", ""), str):
         raise ValueError("no sources / mappings")
-    root = data.get("sourceRoot") or ""
-    contents = data.get("sourcesContent") or []
+    root = data.get("sourceRoot")
+    root = root.rstrip("/") + "/" if isinstance(root, str) and root else ""
+    contents = data.get("sourcesContent")
+    contents = contents if isinstance(contents, list) else []
     out = []
-    for i, s in enumerate(sources):
-        path = clean_path((root.rstrip("/") + "/" if root else "") + (s or ""))
+    for i, s in enumerate(sources[:max(0, room[0])]):
+        path = clean_path(root + (s if isinstance(s, str) else ""))
         content = contents[i] if i < len(contents) and isinstance(contents[i], str) else None
         out.append(Source(path, content, is_library(path)))
+    room[0] -= len(sources)
     return SourceMap(out, data.get("mappings", ""))
 
 

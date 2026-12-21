@@ -67,7 +67,8 @@ _ENV_OBJECT = re.compile(r"process\.env|import\.meta\.env")
 def find(text: str) -> list[EnvVar]:
     out, seen = [], set()
     for a in _PREFIX.finditer(text):                   # NAME: value pairs, anchored on the prefix
-        m = _PAIR.search(text, max(0, a.start() - 1), min(len(text), a.end() + 2200))
+        quoted = a.start() > 0 and text[a.start() - 1] in "\"'"
+        m = _PAIR.match(text, a.start() - quoted, min(len(text), a.end() + 2200))
         if m and m.start(1) == a.start():
             out.append(EnvVar(m.group(1), _unquote(m.group(2)), m.start(1)))
             seen.add(m.start(1))

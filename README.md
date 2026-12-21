@@ -14,7 +14,7 @@
 
 ```text
 $ bundle-leak examples/demo-dist
- bundle-leak v0.2.0  ·  demo-dist  ·  4 file(s), 1 KB  ·  1 source map(s)  ·  0.0s
+ bundle-leak v0.3.0  ·  demo-dist  ·  4 file(s), 1 KB  ·  1 source map(s)  ·  0.0s
 
  FINDINGS
   ✖ CRITICAL Environment file inside the build output
@@ -69,7 +69,7 @@ That is the build output of a typical AI-built app (`python examples/make_demo.p
 | | |
 |---|---|
 | **Secret keys** (28 rules) | Supabase `service_role` JWTs and `sb_secret_` keys, OpenAI, Anthropic, AWS key pairs, Stripe / Clerk live and test secrets, GitHub, npm, SendGrid, Slack tokens and webhooks, Discord webhooks, Telegram bots, Hugging Face, Groq, xAI, Replicate, Shopify, Mapbox secret tokens, Google OAuth secrets, Mailgun, Twilio, Azure Storage connection strings, private keys (only with key material), database URLs and URLs with passwords, plus generic `password = "…"` assignments when the value is random-looking |
-| **Public-by-design keys** | Firebase web config, Supabase anon keys and Stripe publishable keys are recognised and *not* raised as leaks. A Google API key outside a Firebase config is `medium`: fine only if it is restricted |
+| **Public-by-design keys** | Firebase web config, Supabase anon keys, Stripe / Clerk and Supabase publishable keys and Mapbox public tokens are recognised and *not* raised as leaks, also when they sit in a `VITE_`-style variable (`info`). A Google key right after the code that loads Maps is `low` and labelled as a browser key: it is safe only when restricted to your referrers, which bundle-leak cannot check without using the key. Any other Google API key is `medium` |
 | **Public env vars** | every `NEXT_PUBLIC_` / `VITE_` / `REACT_APP_` / `EXPO_PUBLIC_` … variable in the bundle, and an alarm when its *name* says secret (`VITE_SUPABASE_SERVICE_ROLE_KEY`, `NEXT_PUBLIC_DATABASE_URL`) |
 | **Source maps** | declared, inline (`data:`), sent in a `SourceMap` header, or *hidden* (served but not referenced). The original files inside them are scanned too, `node_modules` excluded |
 | **Files a deploy should never serve** | `/.env` (and `.env.local`, `.env.production` …), `/.git/HEAD` and `/.git/config`, `.npmrc`, `.htpasswd`, `docker-compose.yml`, `backup.zip`-style archives and `.DS_Store`, at the site root and in the app's folder. Each is recognised by its **content**, so an SPA that answers every path with its `index.html`, or a host that sends 200 "Not Found", never produces one. A served `.env` is reported with its variable *names* only, and its secrets go through the same detectors as the bundles |
@@ -79,6 +79,8 @@ That is the build output of a typical AI-built app (`python examples/make_demo.p
 
 * It fetches the page, its `<script>` and `modulepreload` files, then every chunk those scripts can load. Lazy chunks never appear in the HTML, so it reads them out of the JavaScript statically: ES `import()`, Vite's `__vite__mapDeps` lists, the Next.js build manifest, and webpack's runtime chunk table (`"static/chunks/"+e+"."+{42:"abcd…"}[e]+".js"`), rebuilt into real URLs. Nothing is executed.
 * **Polite by construction.** It only sends GET requests, only on the same site by default (`--scope`), within a request budget (400 by default), with every body capped (also after gzip). Redirects are followed only while they stay in scope. The User-Agent says what it is. A host that answers every path with its `index.html` (most SPA hosts do) is recognised, so a guessed `.map` URL never produces a false "exposed".
+* **Bounded in time.** A read waits at most `--timeout` (15 s) and a whole answer at most four times that, so a server that drips a byte at a time (in the status line, the headers, the body or a redirect) cannot hold the scan. After `--max-time` (300 s) nothing new is fetched and the report says it is incomplete.
+* Even with `--scope any`, a page or a redirect never sends it to loopback, private, link-local, shared or unspecified addresses (a cloud metadata endpoint, `*.internal`, `0.0.0.0`), in any spelling (`2130706433`, `127.1`, `0x7f.1`), unless the scan started on one.
 * **17 extra requests, by default.** After the bundles it asks for the well-known files above (one GET each, in the request budget). `--no-file-probe` turns that off.
 * Third-party scripts (CDNs, analytics) are listed but never fetched.
 
@@ -90,7 +92,7 @@ rsynced to the server, `.git` included. On a live site bundle-leak asks for thos
 ```text
 $ bundle-leak http://127.0.0.1:50804/
 
- bundle-leak v0.2.0  ·  http://127.0.0.1:50804/  ·  6 file(s), 75 KB  ·  19 request(s)  ·  0.1s
+ bundle-leak v0.3.0  ·  http://127.0.0.1:50804/  ·  6 file(s), 75 KB  ·  19 request(s)  ·  0.1s
 
  FINDINGS
   ✖ CRITICAL Database URL with a password
@@ -130,7 +132,8 @@ files themselves (a `.git` folder or an `.npmrc` inside `dist/`).
 
 | Check | Result |
 |---|---|
-| unit, end-to-end and CLI tests | **70** (plus 2 real-build tests in CI) |
+| unit, end-to-end and CLI tests | **105** (plus 2 real-build tests in CI; one more needs FIFOs, so it runs on Linux and macOS, and one needs Windows paths) |
+| hostile servers, maps, bundles and build folders ([`tests/test_hostile_input.py`](tests/test_hostile_input.py)): broken HTTP, a server that drips, decompression bombs, deep and forged source maps, bundles packed with key prefixes, terminal escapes | every one bounded and reported, none crashes the scan; 33 of these 37 tests fail on 0.2.0, the other 4 pin behaviour it already had or need FIFOs |
 | exposed files: a live site with `.env`, `.git` and a backup zip; an SPA that answers everything with 200; a host that answers everything with 200 "Not Found"; Python's own `http.server` serving the demo build | every real file found, nothing reported on the fallback hosts, nothing requested with `--no-file-probe` |
 | live-site tests against a local server that behaves like production hosting: a Vite app with declared and hidden maps, gzip, a redirect off-site, an SPA fallback; and a Next.js app with webpack chunks and a build manifest | every key found, every chunk discovered, nothing fetched off-site, no file fetched twice |
 | **a real production build**: esbuild bundles, splits, minifies and writes source maps, in CI | keys found in the output and traced back to `src/admin.js:1` and `src/main.js:2` |
@@ -159,11 +162,16 @@ bundle-leak dist/ --json | jq '.findings[] | select(.severity=="critical")'
 | `--include-libraries` | also report hits that a source map attributes to `node_modules` |
 | `--scope site\|host\|any` | which hosts a live scan may fetch (default: the same site) |
 | `--max-requests N` · `--timeout S` · `--concurrency N` | politeness limits for live scans |
+| `--max-time S` | stop fetching after this long (default 300) and report what was read, marked incomplete |
 | `--no-map-probe` | fetch only the source maps the bundles declare |
 | `--no-file-probe` | do not ask for `/.env`, `/.git/HEAD` and the other files a deploy should never serve |
 | `--header 'Name: value'` | e.g. a session cookie for a staging site you own |
 
 Exit codes: `0` nothing at or above `--fail-on`, `1` findings, `2` the target could not be scanned.
+
+The JSON report (`schema_version: 2`) is additive over 0.2.0: `complete` and `limits_hit` say whether a limit cut the
+scan short, and every finding carries a `confidence` and a `basis` (below). SARIF results carry the confidence in
+`properties`.
 
 In GitHub Actions, after your build step:
 
@@ -175,6 +183,36 @@ In GitHub Actions, after your build step:
   with: { sarif_file: bundle-leak.sarif }
 ```
 
+## How sure is it
+
+Severity says what a key unlocks; confidence says how sure the rule is that the thing is what its title says.
+
+| Confidence | Rules | Basis |
+|---|---|---|
+| high | Supabase, OpenAI, Anthropic, AWS, Stripe, GitHub, npm, SendGrid, Slack, Discord, Hugging Face, Groq, xAI, Replicate, Shopify, Mapbox, Google, Azure; JWTs; private keys; URLs with a password; served `.env`, `.git` and the other probed files; source maps | the provider's documented format with its fixed prefix; claims that decode; key material after the PEM header; a password in the user-info part; the file's content, not only its name |
+| medium | Telegram, Mailgun, Twilio; secret-named public variables; internal hosts | a short or generic prefix other strings can share; the variable's name alone; a private address or a name that only resolves inside a network |
+| low | `password = "…"`-style assignments; key-named public variables; staging and dev hosts | a secret-sounding name with a random-looking value; a name; a label in the host name |
+
+bundle-leak never sends a key anywhere to test it, so "high" means the format is unmistakable, not that the key works.
+
+## Safety and limits
+
+* **Read-only.** GET requests for the files a browser would download plus the 17 probed paths, never a key it finds. The secret in a finding is redacted in the text, JSON and SARIF reports unless `--show-secrets` is given, and so are env values in the JSON report, a password or key inside a URL the report lists as a host example, and a key inside a third-party script URL. The URL of a file it fetched is shown as it is.
+* **Terminal safety.** File names, source paths, URLs and values from the scanned app are printed with control characters and bidi overrides escaped (`\x1b`, `\u202e`), so a page cannot move the cursor, hide a line, rename the terminal or fake a finding with a newline.
+* **Bounded work:**
+
+  | Limit | Value |
+  |---|---|
+  | requests per live scan | `--max-requests`, 400 (redirects, at most 5 per request, are not counted) |
+  | one answer | 25 MB, also after gzip / deflate; a read waits `--timeout` (15 s), the whole answer four times that |
+  | one live scan | `--max-time`, 300 s |
+  | scripts held in memory | `--concurrency` (4) at a time |
+  | a file in a build folder | 50 MB; a probed file (`backup.zip`, `.DS_Store` …) is read up to its first 1 MB |
+  | sources in one source map | 100,000 (index maps nested deeper than 8 are not read) |
+
+  A limit that is hit (the request budget, `--max-time`, an answer cut at 25 MB or at its time limit, a build file over 50 MB, sources past 100,000, index maps nested past 8) is listed in the report as `limit reached, the scan is incomplete` and in the JSON `limits_hit`, with `complete: false`. The exit code follows the findings either way: if a partial scan should fail your CI, check `complete`.
+* **Build folders.** Only regular files are read (a FIFO or device named `app.js` is skipped). A `sourceMappingURL` that points outside the folder is not read, and not even looked up (on Windows, looking up `\\host\share\x.map` would contact that host): that map is not part of the deploy. A root-relative one (`/assets/app.js.map`) is looked up in the folder.
+
 ## Limits, plainly
 
 * It finds secrets by their documented formats. A key with no recognisable format only shows up if it is assigned to a secret-sounding name and looks random.
@@ -182,6 +220,10 @@ In GitHub Actions, after your build step:
 * It reads what the server sends. Code that only exists after login is out of reach unless you pass a `--header` for a site you own.
 * Without the Public Suffix List, the "same site" check treats the last two labels as the site (three for `co.uk`-style names). Use `--scope host` to be strict.
 * A finding means the secret is public **now**. Removing it from the next build does not undo that, so rotate it.
+* Scope is checked on host names, not on the addresses they resolve to: a public name that points at a private address is fetched like any other host in scope.
+* An answer shorter than its `Content-Length` is read as it is, without a note.
+* The TLS handshake is bounded by `--timeout` per read, not by the whole-answer limit.
+* The HTML of a page is read with Python's `html.parser`. On Python 3.12.10 it is very slow on some malformed pages (16 KB of repeated `<a ` took 9.8 s); 3.14.10 and 3.15.3 read the same page in 0.01 s. Run it on a current Python patch release.
 
 ## Use responsibly
 
