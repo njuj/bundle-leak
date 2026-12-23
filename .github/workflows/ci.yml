@@ -55,9 +55,12 @@ jobs:
         with:
           node-version: "22"
       - name: install esbuild
+        # one command per line: bash -e does not stop on a failure before &&, so a failed install would pass here
         run: |
-          mkdir -p "$RUNNER_TEMP/esb" && cd "$RUNNER_TEMP/esb"
-          npm init -y >/dev/null && npm install --no-audit --no-fund esbuild@0.28.1
+          mkdir -p "$RUNNER_TEMP/esb"
+          cd "$RUNNER_TEMP/esb"
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund esbuild@0.28.1
           echo "ESBUILD=$RUNNER_TEMP/esb/node_modules/.bin/esbuild" >> "$GITHUB_ENV"
       - name: scan esbuild's output, as a folder and served like production
         run: python -m unittest discover -s tests -p "test_realbuild.py" -v
