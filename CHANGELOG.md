@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- **Breaking for scripts that read the exit code:** an unexpected error ended with Python's exit code 1, which reads
+  as findings. It now exits `2`, the error code, with the traceback (escaped) on stderr.
+
+### Security
+- Text from the scanned app (file names, source paths, URLs, values) is escaped for the terminal by Unicode
+  category, not by a list of ranges: every control (Cc), format (Cf: bidi marks, zero-width and tag characters,
+  U+00AD, U+061C), line or paragraph separator (Zl, Zp), lone surrogate (Cs) and code point unassigned in the
+  running Python's Unicode (Cn) is shown as `\xNN`, `\uNNNN` or `\UNNNNNNNN`. Before, among others, tag characters,
+  U+00AD, lone surrogates and unassigned code points reached the terminal raw. Private-use characters stay as they
+  are; JSON output is unchanged.
+- An unexpected error (a bug) printed Python's traceback raw, and a traceback can quote the input. Every line of it
+  is now escaped the same way.
+- A usage error repeated the offending argument raw (`unrecognized arguments: ...`), and a file name can start with
+  `-`. The message is now escaped; argparse's wording and exit code 2 are unchanged.
+
 ## 0.3.1
 
 ### Output

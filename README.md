@@ -167,7 +167,10 @@ bundle-leak dist/ --json | jq '.findings[] | select(.severity=="critical")'
 | `--no-file-probe` | do not ask for `/.env`, `/.git/HEAD` and the other files a deploy should never serve |
 | `--header 'Name: value'` | e.g. a session cookie for a staging site you own |
 
-Exit codes: `0` nothing at or above `--fail-on`, `1` findings, `2` the target could not be scanned.
+Exit codes: `0` nothing at or above `--fail-on`, `1` findings, `2` a target could not be scanned (a URL that gave
+nothing, or a target that is neither a URL nor a folder), a bad option or `--header`, or an unexpected error (its
+traceback, escaped, on stderr). With several targets, the first one that cannot be scanned ends the run, and the
+reports of the targets before it are not printed.
 
 The JSON report (`schema_version: 2`) is additive over 0.2.0: `complete` and `limits_hit` say whether a limit cut the
 scan short, and every finding carries a `confidence` and a `basis` (below). SARIF results carry the confidence in
@@ -198,7 +201,7 @@ bundle-leak never sends a key anywhere to test it, so "high" means the format is
 ## Safety and limits
 
 * **Read-only.** GET requests for the files a browser would download plus the 17 probed paths, never a key it finds. The secret in a finding is redacted in the text, JSON and SARIF reports unless `--show-secrets` is given, and so are env values in the JSON report, a password or key inside a URL the report lists as a host example, and a key inside a third-party script URL. The URL of a file it fetched is shown as it is.
-* **Terminal safety.** File names, source paths, URLs and values from the scanned app are printed with control characters and bidi overrides escaped (`\x1b`, `\u202e`), so a page cannot move the cursor, hide a line, rename the terminal or fake a finding with a newline.
+* **Terminal safety.** File names, source paths, URLs and values from the scanned app are printed with control characters and bidi overrides escaped (`\x1b`, `\u202e`), so a page cannot move the cursor, hide a line, rename the terminal or fake a finding with a newline. Escaping goes by Unicode category: every control, format (bidi, zero-width, tag characters), line or paragraph separator, lone surrogate and code point unassigned in the running Python's Unicode; private-use characters are not escaped.
 * **Bounded work:**
 
   | Limit | Value |
