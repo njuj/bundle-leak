@@ -38,8 +38,13 @@ def clean(text: str) -> str:
     return _CANDIDATE.sub(_escape, text)
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        super().error(clean(message))     # argparse quotes the offending argument (a file name can start with -)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(
+    ap = _Parser(
         prog="bundle-leak",
         description="Find what a web app ships to every visitor that it should not: secret keys, public env vars "
                     "with secret names, exposed source maps, internal hosts. Scans a live site (only the files a "
