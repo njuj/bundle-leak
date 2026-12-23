@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sys
+import unicodedata
 from pathlib import Path
 
 from . import __version__
@@ -16,13 +17,24 @@ from .scan import Location, Report, Scanner, short
 COLOR = {"critical": "1;31", "high": "31", "medium": "33", "low": "36", "info": "2"}
 SCHEMA_VERSION = 2
 
-# control characters and bidi overrides from a scanned site would act on the terminal (or fake a line)
-_UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]")
+# control characters and bidi overrides from a scanned site would act on the terminal (or fake a line): every
+# character of categories Cc, Cf (bidi, zero-width, tag characters), Zl, Zp and lone surrogates (Cs) is escaped;
+# printable ASCII is never looked up
+_CANDIDATE = re.compile("[^\x20-\x7e]")
+_UNSAFE = frozenset(("Cc", "Cf", "Zl", "Zp", "Cs"))
+
+
+def _escape(m: re.Match) -> str:
+    c = m[0]
+    if unicodedata.category(c) not in _UNSAFE:
+        return c
+    n = ord(c)
+    return f"\\x{n:02x}" if n < 0x100 else f"\\u{n:04x}" if n < 0x10000 else f"\\U{n:08x}"
 
 
 def clean(text: str) -> str:
     """Untrusted text made safe to print: control and bidi characters are shown escaped (\\x1b, \\u202e)."""
-    return _UNSAFE.sub(lambda m: f"\\x{ord(m[0]):02x}" if ord(m[0]) < 0x100 else f"\\u{ord(m[0]):04x}", text)
+    return _CANDIDATE.sub(_escape, text)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -207,7 +219,7 @@ def main(argv: list[str] | None = None) -> int:
         elif Path(target).is_dir():
             report = scanner.scan_dir(Path(target))
         else:
-            print(f"bundle-leak: {target} is neither an http(s) URL nor a folder", file=sys.stderr)
+            print(f"bundle-leak: {clean(target)} is neither an http(s) URL nor a folder", file=sys.stderr)
             return 2
         reports.append(report)
     if args.sarif:
