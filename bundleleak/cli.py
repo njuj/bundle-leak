@@ -21,7 +21,7 @@ SCHEMA_VERSION = 2
 # character of categories Cc, Cf (bidi, zero-width, tag characters), Zl, Zp and lone surrogates (Cs) is escaped;
 # printable ASCII is never looked up
 _CANDIDATE = re.compile("[^\x20-\x7e]")
-_UNSAFE = frozenset(("Cc", "Cf", "Zl", "Zp", "Cs"))
+_UNSAFE = frozenset(("Cc", "Cf", "Zl", "Zp", "Cs", "Cn"))   # Cn: unassigned in this Python's Unicode
 
 
 def _escape(m: re.Match) -> str:
