@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,7 +7,7 @@ name = "bundle-leak"
 dynamic = ["version"]
 description = "Find what a web app ships to every visitor that it shouldn't: secret keys in JS bundles, public env vars with secret names, exposed source maps, internal hosts. Live sites or build folders. Zero dependencies."
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
 requires-python = ">=3.10"
 authors = [{ name = "kira", email = "286490266+njuj@users.noreply.github.com" }]
 keywords = ["secrets", "secret-scanning", "javascript", "source-maps", "supabase", "nextjs", "vite", "appsec", "devsecops"]
@@ -16,7 +16,6 @@ classifiers = [
     "Environment :: Console",
     "Intended Audience :: Developers",
     "Intended Audience :: Information Technology",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Topic :: Security",
