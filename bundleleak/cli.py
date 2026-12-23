@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sys
+import traceback
 import unicodedata
 from pathlib import Path
 
@@ -196,6 +197,15 @@ def to_sarif(reports: list[Report]) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        return _main(argv)
+    except Exception:  # noqa: BLE001 - a bug: Python's traceback, escaped (it can quote the input); 2, as 1 means findings
+        for line in traceback.format_exc().rstrip("\n").split("\n"):   # not splitlines(): it also splits on \x1c, \x85, \u2028
+            print(clean(line), file=sys.stderr)
+        return 2
+
+
+def _main(argv: list[str] | None) -> int:
     args = build_parser().parse_args(argv)
     headers = {}
     for h in args.header:

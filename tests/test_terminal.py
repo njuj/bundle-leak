@@ -11,6 +11,7 @@ import json
 import tempfile
 import unicodedata
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import fakes as F
@@ -121,6 +122,21 @@ class HostileFileNames(unittest.TestCase):
                     self.assertEqual(raw_unsafe(out + err), [], err)
                     self.assertIn(clean(name), out)
         self.assertGreaterEqual(tried, 6)
+
+
+class UnexpectedError(unittest.TestCase):
+    def test_the_traceback_of_an_unexpected_error_is_escaped(self):
+        bad = "".join(raw for raw, _ in HOSTILE)
+        shown = "".join(s for _, s in HOSTILE)
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as d, mock.patch("bundleleak.cli.Scanner", side_effect=RuntimeError("boom " + bad)), \
+                contextlib.redirect_stderr(err):
+            code = main([d])
+        err = err.getvalue()
+        self.assertEqual(code, 2)                    # the tool's own error code: 1 means findings
+        self.assertTrue(err.startswith("Traceback (most recent call last):"))
+        self.assertIn("\nRuntimeError: boom " + shown + "\n", err)
+        self.assertEqual(raw_unsafe(err), [])
 
 
 if __name__ == "__main__":
