@@ -219,7 +219,7 @@ def _main(argv: list[str] | None) -> int:
             print(f"bundle-leak: --header needs 'Name: value', got {h!r}", file=sys.stderr)
             return 2
         headers[name.strip()] = value.strip()
-    reports = []
+    results = []                     # (report, None) for a scanned target, (report, why) for one that could not be
     for target in args.targets:
         scanner = Scanner(show_secrets=args.show_secrets, include_libraries=args.include_libraries)
         if target.startswith(("http://", "https://")):
@@ -227,25 +227,30 @@ def _main(argv: list[str] | None) -> int:
                                       probe_maps=not args.no_map_probe, probe_files=not args.no_file_probe,
                                       concurrency=args.concurrency, max_time=args.max_time,
                                       timeout=args.timeout, headers=headers)
-            if not report.assets:
-                why = clean("; ".join(report.errors)) or "nothing found"
-                print(f"bundle-leak: could not fetch {clean(target)}: {why}", file=sys.stderr)
-                return 2
+            why = None if report.assets else "could not fetch: " + ("; ".join(report.errors) or "nothing found")
+            if why:
+                print(f"bundle-leak: could not fetch {clean(target)}: "
+                      f"{clean('; '.join(report.errors)) or 'nothing found'}", file=sys.stderr)
         elif Path(target).is_dir():
-            report = scanner.scan_dir(Path(target))
+            report, why = scanner.scan_dir(Path(target)), None
         else:
+            report, why = Report(target=target, mode="none"), "neither an http(s) URL nor a folder"
             print(f"bundle-leak: {clean(target)} is neither an http(s) URL nor a folder", file=sys.stderr)
-            return 2
-        reports.append(report)
+        results.append((report, why))  # a target that failed is reported, and the next is still scanned: exit 2
+    reports = [r for r, why in results if not why]
+    if not reports:
+        return 2                     # nothing was scanned: no report, as before
     if args.sarif:
         args.sarif.write_text(json.dumps(to_sarif(reports), indent=2), encoding="utf-8")
     if args.json:
-        data = [to_json(r) for r in reports]
+        data = [to_json(r) | ({"error": why, "complete": False} if why else {}) for r, why in results]
         print(json.dumps(data[0] if len(data) == 1 else data, indent=2))   # ASCII: valid in any console encoding
     else:
         if hasattr(sys.stdout, "reconfigure"):
             sys.stdout.reconfigure(errors="replace")
         color = not args.no_color and "NO_COLOR" not in os.environ and sys.stdout.isatty()
         sys.stdout.write(render(reports, args.min_severity, color, sys.stdout))
+    if len(reports) < len(results):
+        return 2
     worst = min((RANK[f.severity] for r in reports for f in r.findings), default=99)
     return 1 if worst <= RANK[args.fail_on] else 0

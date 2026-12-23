@@ -169,8 +169,10 @@ bundle-leak dist/ --json | jq '.findings[] | select(.severity=="critical")'
 
 Exit codes: `0` nothing at or above `--fail-on`, `1` findings, `2` a target could not be scanned (a URL that gave
 nothing, or a target that is neither a URL nor a folder), a bad option or `--header`, or an unexpected error (its
-traceback, escaped, on stderr). With several targets, the first one that cannot be scanned ends the run, and the
-reports of the targets before it are not printed.
+traceback, escaped, on stderr). With several targets, a target that cannot be scanned is named on stderr and the
+others are still scanned and reported; the exit code is then `2`, whatever was found. In `--json` output that target
+is an entry with `error` and `complete: false` and no findings. When no target could be scanned nothing is printed
+on stdout and no SARIF file is written. SARIF lists the scanned targets only.
 
 The JSON report (`schema_version: 2`) is additive over 0.2.0: `complete` and `limits_hit` say whether a limit cut the
 scan short, and every finding carries a `confidence` and a `basis` (below). SARIF results carry the confidence in

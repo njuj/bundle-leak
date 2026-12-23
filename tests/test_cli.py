@@ -84,6 +84,39 @@ class Cli(unittest.TestCase):
         _, out, _ = run(self.root / "dist", self.root / "clean", "--json")
         self.assertEqual(len(json.loads(out)), 2)
 
+    def test_a_target_that_cannot_be_scanned_does_not_end_the_run(self):
+        # each failed target is reported and the others are still scanned; any failure gives exit 2
+        missing = self.root / "no-such-folder"
+        code, out, err = run(self.root / "dist", missing, self.root / "clean", "--json")
+        self.assertEqual(code, 2)
+        data = json.loads(out)
+        self.assertEqual([d["target"] for d in data], [str(self.root / "dist"), str(missing), str(self.root / "clean")])
+        self.assertTrue(data[0]["findings"])
+        self.assertNotIn("error", data[0])
+        self.assertEqual((data[1]["error"], data[1]["complete"], data[1]["findings"]),
+                         ("neither an http(s) URL nor a folder", False, []))
+        self.assertTrue(data[2]["complete"])
+        self.assertIn(f"{missing} is neither an http(s) URL nor a folder", err)
+        code, out, err = run(self.root / "dist", missing)                  # text: the scanned target's report
+        self.assertEqual(code, 2)
+        self.assertIn("stripe", out.lower())
+
+    def test_a_url_without_assets_is_reported_and_the_next_target_scanned(self):
+        from unittest import mock
+        from bundleleak.scan import Report
+        down = Report(target="http://127.0.0.1:9/", mode="url", errors=["connection refused (synthetic)"])
+        with mock.patch("bundleleak.cli.Scanner.scan_url", return_value=down):
+            code, out, err = run("http://127.0.0.1:9/", self.root / "clean", "--json")
+            self.assertEqual(code, 2)
+            data = json.loads(out)
+            self.assertEqual(data[0]["error"], "could not fetch: connection refused (synthetic)")
+            self.assertEqual(data[1]["target"], str(self.root / "clean"))
+            self.assertIn("could not fetch http://127.0.0.1:9/: connection refused (synthetic)", err)
+            code, out, err = run("http://127.0.0.1:9/", "--json")          # nothing scanned: no report, as before
+            self.assertEqual((code, out), (2, ""))
+        code, out, err = run(self.root / "nope", "--json")
+        self.assertEqual((code, out), (2, ""))
+
 
 if __name__ == "__main__":
     unittest.main()

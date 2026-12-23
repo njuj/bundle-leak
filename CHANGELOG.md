@@ -3,6 +3,11 @@
 ## Unreleased
 
 ### Changed
+- With several targets, a target that cannot be scanned (a URL that gave no assets, or neither a URL nor a folder)
+  no longer ends the run. It is named on stderr as before, the other targets are still scanned and printed, and
+  the exit code is `2`. In `--json` it is an entry with `error` and `complete: false`. Before, the run stopped
+  there with `2` and the reports of the targets already scanned were not printed. A single target that cannot be
+  scanned behaves as before: nothing on stdout, exit `2`.
 - **Breaking for scripts that read the exit code:** an unexpected error ended with Python's exit code 1, which reads
   as findings. It now exits `2`, the error code, with the traceback (escaped) on stderr.
 
