@@ -10,7 +10,6 @@ bypasses every Row Level Security policy.
 from __future__ import annotations
 
 import base64
-import binascii
 import bisect
 import json
 import math
@@ -86,34 +85,61 @@ def redact(secret: str, keep: int = 4) -> str:
     return f"{secret[:head]}…({len(secret)})…{secret[-keep:]}"
 
 
-MAX_JSON_DEPTH = 1000   # far deeper than any real document; json.loads alone stops near 2,500 on Windows
-                        # 3.12 and, since 3.14, wherever the thread's stack runs out (much deeper elsewhere)
+MAX_JWT = 1 << 20          # characters of a token whose claims are read; a longer one is reported, unverified
+MAX_CLAIMS_DEPTH = 100     # far deeper than any real claims; past it only the top-level claims are read, because
+                           # how deep json.loads goes depends on the Python version and, since 3.14, on the C stack
+_JSON_MARK = re.compile(r'[\[\]{}"]|\\.', re.S)
 
 
-def too_deep(value, limit: int = MAX_JSON_DEPTH) -> bool:
-    """More than `limit` nested lists and objects. Checked after json.loads, without recursion: since 3.14 the
-    parser's own limit depends on the C stack size, so the same input parses on Linux and fails on Windows."""
-    stack = [(value, 1)]
-    while stack:
-        v, d = stack.pop()
-        if d > limit:
-            return True
-        stack.extend((c, d + 1) for c in (v.values() if isinstance(v, dict) else v) if isinstance(c, (dict, list)))
-    return False
+def _outline(text: str) -> tuple[int, str]:
+    """(nesting depth, the JSON text with every list and object below the top level emptied). One pass, without
+    recursion. What an emptied value held is not checked."""
+    depth = deepest = pos = 0
+    in_string, out = False, []
+    for m in _JSON_MARK.finditer(text):
+        c = m[0]
+        if c == '"':
+            in_string = not in_string
+        elif in_string or len(c) == 2:                    # inside a string, or an escaped character
+            continue
+        elif c in "[{":
+            depth += 1
+            deepest = max(deepest, depth)
+            if depth == 2:
+                out.append(text[pos:m.start()])
+        else:
+            depth -= 1
+            if depth == 1:
+                out.append("[]")
+                pos = m.end()
+    if depth or in_string:
+        raise ValueError("unbalanced JSON")
+    return deepest, "".join(out) + text[pos:]
+
+
+def _read_claims(token: str) -> tuple[dict | None, str]:
+    """(the claims or None, what of them was not read)."""
+    if len(token) > MAX_JWT:
+        return None, f"longer than {MAX_JWT:,} characters, claims not read"
+    try:
+        payload = token.split(".")[1]
+        text = base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)).decode("utf-8", "replace")
+        depth, outline = _outline(text)
+        # a number too long for int() (4,300 digits, on most versions) stays text: it must not hide the role
+        claims = json.loads(text if depth <= MAX_CLAIMS_DEPTH else outline,
+                            parse_int=lambda n: int(n) if len(n) < 1000 else n)
+    except (IndexError, ValueError):                      # binascii.Error is a ValueError
+        claims = None
+    if not isinstance(claims, dict):
+        return None, "the claims could not be read"
+    if depth <= MAX_CLAIMS_DEPTH:
+        return claims, ""
+    return {k: v for k, v in claims.items() if not isinstance(v, (dict, list))} or None, \
+        f"claims nested more than {MAX_CLAIMS_DEPTH} deep, only the top level read"
 
 
 def jwt_claims(token: str) -> dict | None:
-    try:
-        payload = token.split(".")[1]
-        data = base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
-        claims = json.loads(data)
-        if not isinstance(claims, dict):
-            return None
-        if too_deep(claims):    # keep the flat claims (role, iss, ...): a deep sibling must not hide a service_role
-            claims = {k: v for k, v in claims.items() if not isinstance(v, (dict, list))} or None
-        return claims
-    except (IndexError, ValueError, binascii.Error, UnicodeDecodeError, RecursionError):
-        return None
+    return _read_claims(token)[0]
 
 
 def _near(text: str, m: re.Match, pattern: str, radius: int = 600) -> re.Match | None:
@@ -181,20 +207,28 @@ def _google(m, text):
     return ("medium", "Google API key", "")
 
 
+def _brief(value) -> str:
+    s = str(value)
+    return s if len(s) <= 100 else s[:100] + "…"
+
+
 def _jwt(m, text):
-    claims = jwt_claims(m.group(1))
-    if claims is None:
-        return None
+    claims, unread = _read_claims(m.group(1))
+    if claims is None:                                   # it may be a service_role key: never passed over
+        return ("low", "JSON Web Token", f"unverified: {unread}")
     role = str(claims.get("role", "")).lower()
     iss, ref = str(claims.get("iss", "")), claims.get("ref")
-    shown = " · ".join(f"{k}={claims[k]}" for k in ("role", "ref", "iss") if k in claims)
+    shown = " · ".join(f"{k}={_brief(claims[k])}" for k in ("role", "ref", "iss") if k in claims)
     if role == "service_role":
         return ("critical", "Supabase service_role key", shown)
     if role == "anon" and ("supabase" in iss or ref):
         return ("info", "Supabase anon key", shown + " (public by design; Row Level Security must be on)")
     if role in ("admin", "superuser", "root") or claims.get("admin") is True or claims.get("is_admin") is True:
         return ("high", "JWT that grants admin rights", shown or "admin=true")
-    return ("low", "Signed JWT embedded in the bundle", shown or ", ".join(sorted(claims)[:6]))
+    detail = shown or ", ".join(_brief(k) for k in sorted(claims)[:6])
+    if unread and not role:
+        detail += f" · unverified: {unread}"
+    return ("low", "Signed JWT embedded in the bundle", detail)
 
 
 _KEY_KINDS = {"RSA": "RSA", "EC": "EC", "DSA": "DSA", "OPENSSH": "OpenSSH", "PGP": "PGP", "ENCRYPTED": "Encrypted"}
@@ -285,7 +319,7 @@ RULES: list[Rule] = [
          re.compile(r"(?<![A-Za-z0-9_.-])(eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})"
                     r"(?![A-Za-z0-9_-])"),
          "A service_role key bypasses Row Level Security: anyone can read and write every table. " + ROTATE,
-         check=_jwt, prefilter=re.compile(r"eyJ"), window=8192),
+         check=_jwt, prefilter=re.compile(r"eyJ[A-Za-z0-9_.-]*")),     # the whole token, however long
     Rule("sendgrid-api-key", "SendGrid API key", "critical",
          re.compile(r"(?<![A-Za-z0-9_-])(SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43})(?![A-Za-z0-9_-])"),
          "Anyone can send mail as you. " + ROTATE, check=_real("critical", "SendGrid API key"),

@@ -174,8 +174,8 @@ others are still scanned and reported; the exit code is then `2`, whatever was f
 is an entry with `error` and `complete: false` and no findings. When no target could be scanned nothing is printed
 on stdout and no SARIF file is written. SARIF lists the scanned targets only.
 
-The JSON report (`schema_version: 2`) is additive over 0.2.0: `complete` and `limits_hit` say whether a limit cut the
-scan short, and every finding carries a `confidence` and a `basis` (below). SARIF results carry the confidence in
+The JSON report (`schema_version: 2`) is additive over 0.2.0: `complete` is false when a limit cut the
+scan short (`limits_hit` names it) or a file could not be read (`unread_files` names it), and every finding carries a `confidence` and a `basis` (below). SARIF results carry the confidence in
 `properties`.
 
 In GitHub Actions, after your build step:
@@ -195,7 +195,7 @@ Severity says what a key unlocks; confidence says how sure the rule is that the 
 | Confidence | Rules | Basis |
 |---|---|---|
 | high | Supabase, OpenAI, Anthropic, AWS, Stripe, GitHub, npm, SendGrid, Slack, Discord, Hugging Face, Groq, xAI, Replicate, Shopify, Mapbox, Google, Azure; JWTs; private keys; URLs with a password; served `.env`, `.git` and the other probed files; source maps | the provider's documented format with its fixed prefix; claims that decode; key material after the PEM header; a password in the user-info part; the file's content, not only its name |
-| medium | Telegram, Mailgun, Twilio; secret-named public variables; internal hosts | a short or generic prefix other strings can share; the variable's name alone; a private address or a name that only resolves inside a network |
+| medium | Telegram, Mailgun, Twilio; a JWT whose claims could not be read; secret-named public variables; internal hosts | a short or generic prefix other strings can share; the three-part JWT format alone; the variable's name alone; a private address or a name that only resolves inside a network |
 | low | `password = "…"`-style assignments; key-named public variables; staging and dev hosts | a secret-sounding name with a random-looking value; a name; a label in the host name |
 
 bundle-leak never sends a key anywhere to test it, so "high" means the format is unmistakable, not that the key works.
@@ -213,9 +213,14 @@ bundle-leak never sends a key anywhere to test it, so "high" means the format is
   | one live scan | `--max-time`, 300 s |
   | scripts held in memory | `--concurrency` (4) at a time |
   | a file in a build folder | 50 MB; a probed file (`backup.zip`, `.DS_Store` …) is read up to its first 1 MB |
+  | one JWT | claims are read up to a token of 1,048,576 characters; nested more than 100 deep, only the top-level claims are read |
   | sources in one source map | 100,000 (index maps nested deeper than 8 are not read) |
 
   A limit that is hit (the request budget, `--max-time`, an answer cut at 25 MB or at its time limit, a build file over 50 MB, sources past 100,000, index maps nested past 8) is listed in the report as `limit reached, the scan is incomplete` and in the JSON `limits_hit`, with `complete: false`. The exit code follows the findings either way: if a partial scan should fail your CI, check `complete`.
+
+  A JWT is never passed over for its length or nesting: when its claims cannot be read, it is a `low` "JSON Web Token" finding marked `unverified`. It may be a `service_role` key, so decode it yourself. A placeholder in the shape of a JWT gets the same finding.
+
+  A file that could not be read (no permission, a path too long for Windows, larger than 50 MB, a folder that cannot be listed, a script answered with an error other than 404, a declared source map with a server or connection error) also gives `complete: false`. It is listed in the JSON `unread_files`, with the reason in `errors`. A refused source map (4xx) and a map outside the folder are not counted.
 * **Build folders.** Only regular files are read (a FIFO or device named `app.js` is skipped). A `sourceMappingURL` that points outside the folder is not read, and not even looked up (on Windows, looking up `\\host\share\x.map` would contact that host): that map is not part of the deploy. A root-relative one (`/assets/app.js.map`) is looked up in the folder.
 
 ## Limits, plainly

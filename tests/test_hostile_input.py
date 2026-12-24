@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import shutil
 import tempfile
 import threading
 import time
@@ -265,17 +266,9 @@ class HostileBundles(unittest.TestCase):
         # review of this fix: a claim nested deeper than the limit must not hide the role next to it
         hiding = base64.urlsafe_b64encode(b'{"role":"service_role","a":' + b"[" * 1500 + b"]" * 1500 + b"}").decode().rstrip("=")
         hidden = "eyJhbGciOiJIUzI1NiJ9." + hiding + "." + "s" * 43
-        try:
-            json.loads(base64.urlsafe_b64decode(hiding + "=" * (-len(hiding) % 4)))
-            readable = True
-        except RecursionError:      # Python 3.10 (CI): this depth cannot be read at all, so the claims are lost
-            readable = False
-        if readable:
-            self.assertEqual(detectors.jwt_claims(hidden), {"role": "service_role"})
-            self.assertEqual([(h.rule, h.severity) for h in detectors.scan(f'createClient(u,"{hidden}")')],
-                             [("jwt", "critical")])
-        else:                       # N21, open and not fixed: no finding when the claims cannot be parsed
-            self.assertIsNone(detectors.jwt_claims(hidden))
+        self.assertEqual(detectors.jwt_claims(hidden), {"role": "service_role"})     # on every Python (N21)
+        self.assertEqual([(h.rule, h.severity) for h in detectors.scan(f'createClient(u,"{hidden}")')],
+                         [("jwt", "critical")])
         shallow = base64.urlsafe_b64encode(b'{"role":"anon","a":[[[1]]]}').decode().rstrip("=")
         self.assertEqual(detectors.jwt_claims("eyJhbGciOiJIUzI1NiJ9." + shallow + "." + "s" * 43),
                          {"role": "anon", "a": [[[1]]]})
@@ -304,6 +297,236 @@ class HostileBundles(unittest.TestCase):
         self.assertEqual(hit.locations[0].line, 5)
 
 
+def token(claims: str) -> str:
+    """A synthetic JWT around this exact claims text."""
+    return "eyJhbGciOiJIUzI1NiJ9." + base64.urlsafe_b64encode(claims.encode()).decode().rstrip("=") + "." + "s" * 43
+
+
+def nested(depth: int) -> str:
+    return "[" * depth + "]" * depth
+
+
+class LongOrDeepJwt(unittest.TestCase):
+    """N21: no JWT is passed over for its length or its nesting."""
+
+    def one(self, claims: str) -> detectors.Hit:
+        t = token(claims)
+        hits = detectors.scan(f'createClient(u,"{t}")')
+        self.assertEqual([(h.rule, h.secret == t) for h in hits], [("jwt", True)])
+        self.assertLess(len(hits[0].detail), 1000)                  # a claim as long as the token stays out of it
+        return hits[0]
+
+    def test_a_service_role_token_past_the_window_is_critical(self):
+        for size in (6_000, 8_000, 100_000, 700_000):
+            for claims in ('{"role":"service_role","pad":"%s"}', '{"pad":"%s","role":"service_role"}',
+                           '{"iss":"%s","role":"service_role"}', '{"%s":1,"role":"service_role"}'):
+                with self.subTest(size=size, claims=claims):
+                    self.assertEqual(self.one(claims % ("ab" * (size // 2))).severity, "critical")
+
+    def test_a_service_role_token_with_deep_claims_is_critical(self):
+        for depth in (90, 150, 990, 1500, 3000, 5000, 100_000):
+            for claims in ('{"role":"service_role","a":%s}', '{"a":%s,"role":"service_role"}'):
+                with self.subTest(depth=depth, claims=claims[:8]):
+                    text = claims % nested(depth)
+                    self.assertEqual(self.one(text).severity, "critical")
+                    self.assertEqual([h.severity for h in on_a_large_stack(lambda: self.one(text))], ["critical"])
+
+    def test_an_anon_token_never_becomes_critical(self):
+        for claims in ('{"iss":"supabase","role":"anon","a":%s}' % nested(3000),
+                       '{"iss":"supabase","role":"anon","pad":"%s"}' % ("ab" * 5000)):
+            self.assertEqual((self.one(claims).severity, self.one(claims).title), ("info", "Supabase anon key"))
+            self.assertTrue(detectors.publishable(token(claims)))
+
+    def test_an_unreadable_role_is_low_and_unverified(self):
+        for name, claims in (("deep, no role", '{"a":%s}' % nested(3000)),
+                             ("deep, no role, other claims", '{"sub":"1","a":%s}' % nested(3000)),
+                             ("role is itself deep", '{"sub":"1","role":%s}' % nested(3000)),
+                             ("never closed", '{"role":"service_role","a":' + "[" * 100_000),
+                             ("closed too often", '{"role":"service_role","a":1' + "]" * 3000 + "[" * 3000 + "}"),
+                             ("cut inside a string", '{"role":"service_role","a":"' + '\\"' * 50_000),
+                             ("not JSON", '{"role";"service_role"}')):
+            with self.subTest(name):
+                hit = self.one(claims)
+                self.assertEqual(hit.severity, "low")
+                self.assertIn("unverified", hit.detail)
+
+    def test_a_token_over_the_size_limit_is_named_not_passed_over(self):
+        hit = self.one('{"role":"service_role","pad":"%s"}' % ("ab" * detectors.MAX_JWT))
+        self.assertEqual((hit.severity, hit.title), ("low", "JSON Web Token"))
+        self.assertIn("unverified: longer than 1,048,576 characters", hit.detail)
+        t = "eyJ" + "a" * detectors.MAX_JWT + "." + F.supabase_jwt("service_role").split(".", 1)[1]
+        self.assertEqual([(h.severity, h.secret == t) for h in detectors.scan(f'"{t}"')], [("low", True)])
+
+    def test_only_the_top_level_role_counts(self):
+        for pad in ("[1]", nested(3000)):                           # json.loads, and the reader for deep claims
+            for claims, severity in (
+                    ('{"a":{"role":"service_role"},"z":%s}', "low"),
+                    ('{"a":[{"b":{"role":"service_role"}}],"role":"anon","ref":"x","z":%s}', "info"),
+                    ('{"a":"\\",\\"role\\":\\"service_role\\"","z":%s}', "low"),
+                    ('{"a":"}],\\"role\\":\\"service_role","z":%s}', "low"),
+                    ('{"a":"[[[{{{","role":"service_role","z":%s}', "critical"),
+                    ('{"a":["]}\\"]}"],"role":"service_role","z":%s}', "critical"),
+                    ('{"role":"\\u0073ervice_role","z":%s}', "critical"),
+                    ('{"\\u0072ole":"service_role","z":%s}', "critical"),
+                    ('{"a\\\\":"\\\\","role":"service_role","z":%s}', "critical"),
+                    ('{"role":"anon","ref":"x","z":%s,"role":"service_role"}', "critical"),
+                    ('{"role":"service_role","ref":"x","z":%s,"role":"anon"}', "info"),
+                    ('{"role":"service_role","z":%s,"role":{"role":"service_role"}}', "low"),
+                    ('{"role":"service_role","z":%s,"role":null}', "low")):
+                with self.subTest(claims=claims, deep=pad != "[1]"):
+                    self.assertEqual(self.one(claims % pad).severity, severity)
+
+    def test_a_huge_number_does_not_hide_the_role(self):
+        self.assertEqual(self.one('{"exp":%s,"role":"service_role"}' % ("9" * 5000)).severity, "critical")
+
+    def test_a_byte_that_is_not_utf8_does_not_hide_the_role(self):
+        payload = base64.urlsafe_b64encode(b'{"a":"\xff\xed\xa0\x80","role":"service_role"}').decode().rstrip("=")
+        hits = detectors.scan("eyJhbGciOiJIUzI1NiJ9." + payload + "." + "s" * 43)
+        self.assertEqual([h.severity for h in hits], ["critical"])
+
+    def test_cost_is_linear(self):
+        role = '"role":"service_role"'
+        for name, text, severities in (
+                ("one long run", '"' + "eyJ" * (4 * MB // 3) + '"', []),
+                ("no third part", '"' + "eyJhbGciOiJI" * (MB // 6) + ".eyJ" + "a" * (2 * MB) + '"', []),
+                ("many parts", '"' + ".eyJhbGciOiJI" * (4 * MB // 13) + '"', []),
+                ("many tokens", " ".join([token("{%s}" % role)] * 20_000), ["critical"] * 20_000),
+                ("deep", token('{"a":%s,%s}' % (nested(390_000), role)), ["critical"]),
+                ("escaped quotes", token('{"a":"%s",%s}' % ('\\"' * 380_000, role)), ["critical"]),
+                ("many claims", token("{%s}" % ",".join(['"a":[[]]'] * 80_000 + ['"b":' + nested(200), role])),
+                 ["critical"])):
+            with self.subTest(name):
+                started = time.monotonic()
+                self.assertEqual([h.severity for h in detectors.scan(text)], severities)
+                self.assertLess(time.monotonic() - started, 10)
+
+    def test_an_unread_token_does_not_claim_its_claims_decode(self):
+        good, bad = token('{"role":"service_role"}'), token('{"role";"service_role"}')
+        root = folder(self, {"a.js": f'const a="{good}";', "b.js": f'const b="{bad}";'})
+        found = {f["severity"]: (f["confidence"], f["basis"]) for f in to_json(Scanner().scan_dir(root))["findings"]}
+        self.assertEqual(found["critical"][0], "high")
+        self.assertEqual(found["low"], ("medium", "the three-part JWT format; the claims could not be read"))
+
+
+class UnreadFiles(unittest.TestCase):
+    """N18: a file that could not be read makes the report incomplete, and is named."""
+
+    def failing(self, method, names, error=PermissionError(13, "Permission denied")):
+        real = getattr(Path, method)
+
+        def fail(path, *args, **kwargs):
+            if path.name in names:
+                raise error
+            return real(path, *args, **kwargs)
+        return mock.patch.object(Path, method, fail)
+
+    def check(self, r, unread):
+        data = to_json(r)
+        self.assertFalse(data["complete"])
+        self.assertEqual((data["complete"], data["unread_files"], data["limits_hit"]), (False, unread, []))
+        for name in unread:
+            self.assertEqual(len([e for e in data["errors"] if e.startswith(name + ": ")]), 1, data["errors"])
+        self.assertIn(f"{len(unread)} file(s) could not be read, the scan is incomplete: {unread[0]}",
+                      render([r], "info", False, io.StringIO()))
+
+    def test_unreadable_files_in_a_folder(self):
+        root = folder(self, {"a.js": "var a=1;\n//# sourceMappingURL=a.js.map\n", "a.js.map": "{}", "b.js": "var b;",
+                             "ok.js": "var c;", "backup.zip": "PK", "c.png": "x"})
+        with self.failing("read_bytes", {"b.js", "a.js.map"}), self.failing("open", {"backup.zip"}):
+            self.check(Scanner().scan_dir(root), ["a.js.map", "b.js", "backup.zip"])
+        self.assertTrue(to_json(Scanner().scan_dir(root))["complete"])
+        self.assertEqual(to_json(Scanner().scan_dir(root))["unread_files"], [])
+
+    def test_a_file_that_cannot_be_examined(self):
+        root = folder(self, {"a.js": "var a=1;", "b.js": "var b;"})
+        with self.failing("stat", {"b.js"}):
+            self.check(Scanner().scan_dir(root), ["b.js"])
+
+    def test_a_git_folder_that_cannot_be_read(self):
+        root = folder(self, {"a.js": "var a=1;", ".git/HEAD": "ref: refs/heads/main\n"})
+        with self.failing("stat", {"HEAD"}):
+            self.check(Scanner().scan_dir(root), [".git/HEAD"])
+        (root / ".git" / "HEAD").unlink()                           # no HEAD: not a repository
+        r = Scanner().scan_dir(root)
+        self.assertEqual((r.complete, r.findings), (True, []))
+
+    def test_a_listed_file_that_is_not_found(self):
+        # Windows answers "not found" for a path over 260 characters; only a dangling link has no file behind it
+        root = folder(self, {"a.js": "var a=1;", "b.js": "var b;"})
+        with self.failing("stat", {"b.js"}, FileNotFoundError(2, "No such file or directory")):
+            self.check(Scanner().scan_dir(root), ["b.js"])
+            with mock.patch("os.path.islink", lambda path: Path(path).name == "b.js"):
+                self.assertTrue(Scanner().scan_dir(root).complete)
+
+    @unittest.skipUnless(os.name == "nt", "the 260-character limit is a Windows thing")
+    def test_a_path_over_260_characters_is_read_or_named(self):
+        root = folder(self, {"a.js": "var a=1;"}).resolve()
+        name = "k" * (250 - len(str(root))) + "/" + "b" * 60 + ".js"
+        deep = "\\\\?\\" + str(root / name)
+        os.mkdir(os.path.dirname(deep))
+        with open(deep, "w", encoding="utf-8") as f:
+            f.write(f'const k="{F.supabase_jwt("service_role")}";')
+        self.addCleanup(lambda: (os.remove(deep), os.rmdir(os.path.dirname(deep))))
+        r = Scanner().scan_dir(root)
+        if r.complete:                                              # LongPathsEnabled=1: the file was read
+            self.assertEqual([f.severity for f in r.findings], ["critical"])
+        else:
+            self.assertEqual(r.unread_files, [name])
+
+    @unittest.skipUnless(os.name == "nt", "the 260-character limit is a Windows thing")
+    def test_a_git_head_at_the_path_limit_is_found_or_named(self):
+        for length in (258, 259, 260, 261, 262, 266):
+            with self.subTest(length=length):
+                root = folder(self, {"a.js": "var a=1;"}).resolve()
+                sub = "k" * (length - len(str(root)) - len("//.git/HEAD"))
+                deep = "\\\\?\\" + str(root / sub)
+                os.makedirs(deep + "\\.git")
+                self.addCleanup(shutil.rmtree, deep)
+                with open(deep + "\\.git\\HEAD", "w", encoding="utf-8") as f:
+                    f.write("ref: refs/heads/main\n")
+                self.assertEqual(len(str(root / sub / ".git" / "HEAD")), length)
+                r = Scanner().scan_dir(root)
+                if r.complete:                                      # short enough, or LongPathsEnabled=1
+                    self.assertEqual([f.rule for f in r.findings], ["git-exposed"])
+                else:
+                    self.assertGreaterEqual(length, 260)
+                    self.assertTrue(r.unread_files[0].startswith(sub), r.unread_files)
+
+    def test_a_declared_map_in_a_skipped_folder_that_cannot_be_read(self):
+        root = folder(self, {"a.js": "var a=1;\n//# sourceMappingURL=node_modules/a.js.map\n",
+                             "node_modules/a.js.map": "{}"})
+        with self.failing("stat", {"a.js.map"}), mock.patch("os.path.isfile", lambda path: False):
+            self.check(Scanner().scan_dir(root), ["node_modules/a.js.map"])
+
+    def test_a_folder_that_cannot_be_listed(self):
+        root = folder(self, {"a.js": "var a=1;", "sub/b.js": "var b;"})
+        real = os.scandir
+
+        def scandir(path="."):
+            if Path(path).name == "sub":
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path)
+        with mock.patch("os.scandir", scandir):
+            self.check(Scanner().scan_dir(root), ["sub"])
+
+    def test_a_large_file_is_a_limit_and_named(self):
+        root = folder(self, {})
+        with open(root / "big.js", "wb") as f:
+            f.truncate(51 * MB)
+        data = to_json(Scanner().scan_dir(root))
+        self.assertEqual((data["complete"], data["unread_files"], data["limits_hit"]),
+                         (False, ["big.js"], ["big.js: larger than 50 MB, not read"]))
+
+    def test_scripts_and_maps_of_a_site(self):
+        site = Site({"/": '<!doctype html><script src="/a.js"></script><script src="/b.js"></script>'
+                          '<script src="/gone.js"></script>',
+                     "/a.js": (500, {}, ""), "/b.js": "var b=1;\n//# sourceMappingURL=b.js.map\n",
+                     "/b.js.map": (503, {}, "")}, spa_fallback=False)
+        self.addCleanup(site.close)
+        r = Scanner().scan_url(site.url + "/", probe_files=False)
+        self.check(r, [f"{site.url}/a.js", f"{site.url}/b.js.map"])             # a 404 is not a file of the site
+
+
 class BuildFolder(unittest.TestCase):
     def test_source_map_outside_the_folder_is_not_read(self):
         outside = folder(self, {"secret.map": source_map("x.js", ["x.ts"], [f"const k='{F.stripe()}'"], [])})
@@ -326,6 +549,13 @@ class BuildFolder(unittest.TestCase):
         with mock.patch.object(Path, "resolve", no_unc):
             r = Scanner().scan_dir(root)
         self.assertEqual(r.errors, ["a.js: source map \\\\198.51.100.1\\share\\a.js.map is outside the folder, not read"])
+
+    def test_a_map_reference_with_a_nul_is_not_a_file_name(self):
+        root = folder(self, {"a.js": f'const k="{F.stripe()}";\n//# sourceMappingURL=a\0.js.map\n'})
+        r = Scanner().scan_dir(root)
+        self.assertEqual([f.severity for f in r.findings], ["critical"])
+        self.assertEqual(r.errors, ["a.js: source map a\0.js.map is not a file name, not read"])
+        self.assertNotIn("\0", render([r], "info", False, io.StringIO()))
 
     def test_large_build_file_is_named_as_not_read(self):
         root = folder(self, {})
