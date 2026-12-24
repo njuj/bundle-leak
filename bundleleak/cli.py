@@ -152,6 +152,10 @@ def render(reports: list[Report], min_sev: str, color: bool, stream) -> str:
         if r.suppressed_library_hits:
             notes.append(f"{r.suppressed_library_hits} hit(s) inside node_modules code hidden (--include-libraries)")
         notes += [f"limit reached, the scan is incomplete: {n}" for n in r.limits_hit]
+        if r.unread_files:
+            more = f" and {len(r.unread_files) - 5} more" if len(r.unread_files) > 5 else ""
+            notes.append(f"{len(r.unread_files)} file(s) could not be read, the scan is incomplete: "
+                         f"{', '.join(r.unread_files[:5])}{more}")
         notes += r.errors[:5]
         for n in notes:
             out.append(paint(f" note: {clean(n)}", "2"))
@@ -167,7 +171,7 @@ def to_json(r: Report) -> dict:
     return {
         "schema_version": SCHEMA_VERSION, "version": __version__, "target": r.target, "mode": r.mode,
         "elapsed": round(r.elapsed, 3), "requests": r.requests, "budget_hit": r.budget_hit,
-        "complete": not r.limits_hit, "limits_hit": r.limits_hit,
+        "complete": r.complete, "limits_hit": r.limits_hit, "unread_files": r.unread_files,
         "assets": [{"where": w, "kind": k, "bytes": b} for w, k, b in r.assets],
         "findings": [{"rule": f.rule, "severity": f.severity, "title": f.title, "evidence": f.evidence,
                       "detail": f.detail, "advice": f.advice, "confidence": f.confidence, "basis": f.basis,

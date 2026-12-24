@@ -5,6 +5,7 @@ from __future__ import annotations
 import bisect
 import os
 import re
+import stat
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -38,6 +39,7 @@ CONFIDENCE = {
     **dict.fromkeys(["telegram-bot-token", "mailgun-api-key", "twilio-api-key"],
                     ("medium", "a key format with a short or generic prefix that other strings can share")),
     "jwt": ("high", "a signed JWT whose claims decode; the claims decide the title"),
+    ("jwt", "JSON Web Token"): ("medium", "the three-part JWT format; the claims could not be read"),
     "private-key": ("high", "a PEM private-key header followed by key material"),
     **dict.fromkeys(["database-url", "url-credentials"], ("high", "a URL with a password in its user-info part")),
     "hardcoded-secret": ("low", "a secret-sounding name assigned a random-looking value"),
@@ -88,6 +90,7 @@ class Report:
     api_paths: Counter = field(default_factory=Counter)
     third_party: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    unread_files: list[str] = field(default_factory=list)  # files the scan should have read and could not
     suppressed_library_hits: int = 0
     budget_hit: bool = False
     limits_hit: list[str] = field(default_factory=list)    # any entry: the scan is incomplete
@@ -97,6 +100,16 @@ class Report:
     @property
     def bytes(self) -> int:
         return sum(a[2] for a in self.assets)
+
+    @property
+    def complete(self) -> bool:
+        return not self.limits_hit and not self.unread_files
+
+    def unread(self, where: str, why):
+        """A file that could not be read, named once (a source map is tried with its bundle and on its own)."""
+        if where not in self.unread_files:
+            self.unread_files.append(where)
+            self.errors.append(f"{where}: {getattr(why, 'strerror', None) or why}")
 
 
 class _Lines:
@@ -134,7 +147,8 @@ class Scanner:
     def _add(self, rule, title, severity, evidence, detail, advice, loc: Location, key: str):
         f = self._by_key.get(key)
         if f is None:
-            f = Finding(rule, title, severity, evidence, detail, advice, [], key, *CONFIDENCE[rule])
+            f = Finding(rule, title, severity, evidence, detail, advice, [], key,
+                        *(CONFIDENCE.get((rule, title)) or CONFIDENCE[rule]))
             self._by_key[key] = f
             self.report.findings.append(f)
         elif RANK[severity] < RANK[f.severity]:
@@ -225,6 +239,7 @@ class Scanner:
 
     def _summarise(self):
         r = self.report
+        r.unread_files = sorted(set(r.unread_files))         # scripts are fetched in parallel, in any order
         if r.maps:
             readable = sum(m.readable for m in r.maps)
             hows = Counter(m.how for m in r.maps)
@@ -270,8 +285,11 @@ class Scanner:
         self._by_key = {}
         root = root.resolve()
         files = []
-        for dirpath, dirnames, filenames in os.walk(root):
-            if ".git" in dirnames and Path(dirpath, ".git", "HEAD").is_file():
+        for dirpath, dirnames, filenames in os.walk(
+                root, onerror=lambda e: self.report.unread(_rel(Path(e.filename), root), e)):
+            head = Path(dirpath, ".git", "HEAD")
+            # at 260 characters Windows says "not found" of a HEAD that is there: named, as it cannot be told apart
+            if ".git" in dirnames and self._is_file(head, root, listed=os.name == "nt" and len(str(head)) >= 260):
                 rel = _rel(Path(dirpath, ".git"), root)
                 self._add("git-exposed", "Git repository inside the build output", "high", rel + "/",
                           "everything in the output folder is served to the public, the source history included",
@@ -280,7 +298,7 @@ class Scanner:
             dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
             for name in sorted(filenames):
                 path = Path(dirpath, name)
-                if path.is_file():                           # not a FIFO or device: reading one never ends
+                if self._is_file(path, root, listed=True):   # not a FIFO or device: reading one never ends
                     files.append(path)
         maps_done: set[Path] = set()
         for path in files:
@@ -325,12 +343,22 @@ class Scanner:
         self.report.elapsed = time.perf_counter() - started
         return self.report
 
+    def _is_file(self, path: Path, root: Path, listed: bool = False) -> bool:
+        """A regular file. One that cannot be examined is reported as unread, and so is a `listed` one that is
+        "not found" (Windows says that of a path over 260 characters), unless it is a link to nothing."""
+        try:
+            return stat.S_ISREG(path.stat().st_mode)
+        except OSError as e:
+            if not isinstance(e, FileNotFoundError) or (listed and not os.path.islink(path)):
+                self.report.unread(_rel(path, root), e)
+            return False
+
     def _exposed_file(self, path: Path, rel: str):
         try:
             with path.open("rb") as f:
                 body = f.read(1 << 20)
         except OSError as e:
-            self.report.errors.append(f"{rel}: {e.strerror or e}")
+            self.report.unread(rel, e)
             return
         probe = next((p for p in exposed.PROBES if Path(p.path).name == path.name and p.check(body)), None)
         if probe:
@@ -355,12 +383,13 @@ class Scanner:
     def _read(self, path: Path, rel: str) -> str | None:
         try:
             if path.stat().st_size > 50 * 1024 * 1024:
-                self.report.errors.append(f"{rel}: larger than 50 MB, skipped")
-                self.report.limits_hit.append(f"{rel}: larger than 50 MB, not read")
+                if rel not in self.report.unread_files:
+                    self.report.limits_hit.append(f"{rel}: larger than 50 MB, not read")
+                self.report.unread(rel, "larger than 50 MB, skipped")
                 return None
             return path.read_bytes().decode("utf-8-sig", "replace")
         except OSError as e:
-            self.report.errors.append(f"{rel}: {e.strerror or e}")
+            self.report.unread(rel, e)
             return None
 
     def _local_map(self, js_path: Path, js: str, root: Path):
@@ -376,6 +405,9 @@ class Scanner:
             if re.match(r"^[a-z][a-z0-9+.-]*:", ref, re.I):
                 return None, None, ""                    # an absolute URL: not in this folder
             ref = ref.split("?")[0]
+            if "\0" in ref:                              # no file has such a name, and resolve() can raise on it
+                self.report.errors.append(f"{_rel(js_path, root)}: source map {ref} is not a file name, not read")
+                return None, None, ""
             # checked before resolve() too: on Windows resolving \\host\share\x.map would already reach that host
             candidate = Path(os.path.normpath((root / ref.lstrip("/")) if ref.startswith("/") else
                                               (js_path.parent / ref)))
@@ -384,8 +416,15 @@ class Scanner:
                 return None, None, ""
         else:
             candidate, how = js_path.with_name(js_path.name + ".map").resolve(), "hidden"
-        if candidate.is_file():
-            rel = _rel(candidate, root)
+        rel = _rel(candidate, root)
+        try:
+            found = stat.S_ISREG(candidate.stat().st_mode)
+        except PermissionError as e:
+            self.report.unread(rel, e)
+            found = False
+        except (OSError, ValueError):                    # no such file, or the reference is not a file name
+            found = False
+        if found:
             text = self._read(candidate, rel)
             if text is not None:
                 try:
@@ -409,7 +448,7 @@ class Scanner:
         first = fetcher.get(url)
         if first is None or not first.ok:
             why = first.error if first else "time limit reached" if fetcher.time_hit else "out of scope"
-            self.report.errors.append(f"{url}: {why}")
+            self.report.unread(url, why)
             if fetcher.time_hit:
                 self.report.limits_hit.append(f"time limit (--max-time {max_time:g})")
             self.report.elapsed = time.perf_counter() - started
@@ -482,7 +521,7 @@ class Scanner:
             return None
         if not r.ok:
             if r.status != 404:
-                self.report.errors.append(f"{url}: {r.error}")
+                self.report.unread(url, r.error)
             return None
         if _is_html(r):                                   # an SPA answering every path with index.html
             return None
@@ -508,6 +547,8 @@ class Scanner:
                     self.report.assets.append((m.url, "map", len(m.body)))
                 except ValueError:
                     sm = None
+            elif ref and m is not None and m.error and not 400 <= m.status < 500:   # 4xx: not public
+                self.report.unread(map_url, m.error)
         return js, r.url, sm, map_url if sm else None, how
 
 

@@ -1,6 +1,25 @@
 # Changelog
 
-## Unreleased
+## 0.3.2
+
+### Fixed
+- A JWT longer than about 8,200 characters, or with claims nested too deeply for `json.loads` (about 1,000 levels on
+  Python 3.10, 3,000 on 3.12), gave no finding at all, even with the role `service_role`. The whole token is now
+  matched, and past 100 levels the top-level claims are still read, the same way on every Python version. A number of
+  thousands of digits or a byte that is not UTF-8 in the claims no longer hides the role either.
+- A JWT whose claims cannot be read (not JSON, or a token over 1,048,576 characters) is now a `low` "JSON Web Token"
+  finding marked `unverified`, with confidence `medium`. Before, it was dropped without a word. A placeholder in the
+  shape of a JWT (`eyJhbGci....eyJxxxx....xxxx`, each part long enough) therefore gives this `low` finding too, where
+  it gave none.
+- A scan that could not read a file still said `complete: true`. It now says `complete: false`, and the new JSON key
+  `unread_files` names each one: a file or folder that cannot be opened, a script answered with an error other than
+  404, a declared source map with a server or connection error. A file over 50 MB is in `unread_files` as well as in
+  `limits_hit`. The text report says so too. A folder that could not be listed was not mentioned at all before.
+- A `.git` folder whose `HEAD` cannot be examined, and a file Windows lists but does not find (a path of 260 or more
+  characters without long-path support), are named in `unread_files`. Only a symbolic link to nothing is passed over;
+  a Windows junction to nothing is named too.
+- A NUL character in a `sourceMappingURL` ended the scan of a build folder with a `ValueError` on some Python versions
+  (seen on 3.12). That map is now listed in `errors` as not a file name, and the scan goes on.
 
 ### Changed
 - With several targets, a target that cannot be scanned (a URL that gave no assets, or neither a URL nor a folder)
