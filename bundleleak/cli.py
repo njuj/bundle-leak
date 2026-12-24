@@ -7,28 +7,44 @@ import json
 import os
 import re
 import sys
+import traceback
+import unicodedata
 from pathlib import Path
 
 from . import __version__
 from .detectors import RANK, SEVERITIES
 from .scan import Location, Report, Scanner, short
 
-ICON = {"critical": "✖", "high": "✖", "medium": "⚠", "low": "•", "info": "·"}
-ICON_ASCII = {"critical": "X", "high": "X", "medium": "!", "low": "*", "info": "-"}
 COLOR = {"critical": "1;31", "high": "31", "medium": "33", "low": "36", "info": "2"}
 SCHEMA_VERSION = 2
 
-# control characters and bidi overrides from a scanned site would act on the terminal (or fake a line)
-_UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]")
+# control characters and bidi overrides from a scanned site would act on the terminal (or fake a line): every
+# character of categories Cc, Cf (bidi, zero-width, tag characters), Zl, Zp and lone surrogates (Cs) is escaped;
+# printable ASCII is never looked up
+_CANDIDATE = re.compile("[^\x20-\x7e]")
+_UNSAFE = frozenset(("Cc", "Cf", "Zl", "Zp", "Cs", "Cn"))   # Cn: unassigned in this Python's Unicode
+
+
+def _escape(m: re.Match) -> str:
+    c = m[0]
+    if unicodedata.category(c) not in _UNSAFE:
+        return c
+    n = ord(c)
+    return f"\\x{n:02x}" if n < 0x100 else f"\\u{n:04x}" if n < 0x10000 else f"\\U{n:08x}"
 
 
 def clean(text: str) -> str:
     """Untrusted text made safe to print: control and bidi characters are shown escaped (\\x1b, \\u202e)."""
-    return _UNSAFE.sub(lambda m: f"\\x{ord(m[0]):02x}" if ord(m[0]) < 0x100 else f"\\u{ord(m[0]):04x}", text)
+    return _CANDIDATE.sub(_escape, text)
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        super().error(clean(message))     # argparse quotes the offending argument (a file name can start with -)
 
 
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(
+    ap = _Parser(
         prog="bundle-leak",
         description="Find what a web app ships to every visitor that it should not: secret keys, public env vars "
                     "with secret names, exposed source maps, internal hosts. Scans a live site (only the files a "
@@ -62,12 +78,12 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
-def _glyphs(stream) -> tuple[dict, str, str]:
+def _glyphs(stream) -> tuple[str, str]:
     try:
-        "✖⚠•·└→".encode(getattr(stream, "encoding", None) or "ascii")
-        return ICON, "└", "→"
+        "└→".encode(getattr(stream, "encoding", None) or "ascii")
+        return "└", "→"
     except (UnicodeEncodeError, LookupError):
-        return ICON_ASCII, "`-", "->"
+        return "`-", "->"
 
 
 def _where(loc: Location, target: str, arrow: str) -> str:
@@ -81,7 +97,7 @@ def _where(loc: Location, target: str, arrow: str) -> str:
 
 
 def render(reports: list[Report], min_sev: str, color: bool, stream) -> str:
-    icons, fix, arrow = _glyphs(stream)
+    fix, arrow = _glyphs(stream)
 
     def paint(text, code):
         return f"\033[{code}m{text}\033[0m" if color else text
@@ -99,7 +115,7 @@ def render(reports: list[Report], min_sev: str, color: bool, stream) -> str:
             out.append(paint(" FINDINGS", "1"))
             for f in shown:
                 sev = f.severity.upper()
-                out.append(f"  {paint(icons[f.severity] + ' ' + sev.ljust(8), COLOR[f.severity])} {clean(f.title)}")
+                out.append(f"  {paint(sev.ljust(8), COLOR[f.severity])}   {clean(f.title)}")
                 out.append(f"             {fix} {_where(f.locations[0], r.target, arrow)}")
                 for loc in f.locations[1:3]:
                     out.append(f"               {_where(loc, r.target, arrow)}")
@@ -186,6 +202,15 @@ def to_sarif(reports: list[Report]) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        return _main(argv)
+    except Exception:  # noqa: BLE001 - a bug: Python's traceback, escaped (it can quote the input); 2, as 1 means findings
+        for line in traceback.format_exc().rstrip("\n").split("\n"):   # not splitlines(): it also splits on \x1c, \x85, \u2028
+            print(clean(line), file=sys.stderr)
+        return 2
+
+
+def _main(argv: list[str] | None) -> int:
     args = build_parser().parse_args(argv)
     headers = {}
     for h in args.header:
@@ -194,7 +219,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"bundle-leak: --header needs 'Name: value', got {h!r}", file=sys.stderr)
             return 2
         headers[name.strip()] = value.strip()
-    reports = []
+    results = []                     # (report, None) for a scanned target, (report, why) for one that could not be
     for target in args.targets:
         scanner = Scanner(show_secrets=args.show_secrets, include_libraries=args.include_libraries)
         if target.startswith(("http://", "https://")):
@@ -202,25 +227,30 @@ def main(argv: list[str] | None = None) -> int:
                                       probe_maps=not args.no_map_probe, probe_files=not args.no_file_probe,
                                       concurrency=args.concurrency, max_time=args.max_time,
                                       timeout=args.timeout, headers=headers)
-            if not report.assets:
-                why = clean("; ".join(report.errors)) or "nothing found"
-                print(f"bundle-leak: could not fetch {clean(target)}: {why}", file=sys.stderr)
-                return 2
+            why = None if report.assets else "could not fetch: " + ("; ".join(report.errors) or "nothing found")
+            if why:
+                print(f"bundle-leak: could not fetch {clean(target)}: "
+                      f"{clean('; '.join(report.errors)) or 'nothing found'}", file=sys.stderr)
         elif Path(target).is_dir():
-            report = scanner.scan_dir(Path(target))
+            report, why = scanner.scan_dir(Path(target)), None
         else:
-            print(f"bundle-leak: {target} is neither an http(s) URL nor a folder", file=sys.stderr)
-            return 2
-        reports.append(report)
+            report, why = Report(target=target, mode="none"), "neither an http(s) URL nor a folder"
+            print(f"bundle-leak: {clean(target)} is neither an http(s) URL nor a folder", file=sys.stderr)
+        results.append((report, why))  # a target that failed is reported, and the next is still scanned: exit 2
+    reports = [r for r, why in results if not why]
+    if not reports:
+        return 2                     # nothing was scanned: no report, as before
     if args.sarif:
         args.sarif.write_text(json.dumps(to_sarif(reports), indent=2), encoding="utf-8")
     if args.json:
-        data = [to_json(r) for r in reports]
+        data = [to_json(r) | ({"error": why, "complete": False} if why else {}) for r, why in results]
         print(json.dumps(data[0] if len(data) == 1 else data, indent=2))   # ASCII: valid in any console encoding
     else:
         if hasattr(sys.stdout, "reconfigure"):
             sys.stdout.reconfigure(errors="replace")
         color = not args.no_color and "NO_COLOR" not in os.environ and sys.stdout.isatty()
         sys.stdout.write(render(reports, args.min_severity, color, sys.stdout))
+    if len(reports) < len(results):
+        return 2
     worst = min((RANK[f.severity] for r in reports for f in r.findings), default=99)
     return 1 if worst <= RANK[args.fail_on] else 0

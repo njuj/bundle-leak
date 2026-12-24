@@ -70,6 +70,21 @@ def peak_mb(fn) -> float:
         tracemalloc.stop()
 
 
+
+def on_a_large_stack(fn):
+    """fn() in a thread with a 64 MB stack, the way Linux and macOS run the main thread (8 MB and more): since
+    Python 3.14 how deep json.loads goes depends on the stack size, so CI there parsed what Windows refused."""
+    out = []
+    threading.stack_size(64 * 1024 * 1024)
+    try:
+        t = threading.Thread(target=lambda: out.append(fn()))
+        t.start()
+        t.join()
+    finally:
+        threading.stack_size(0)
+    return out
+
+
 class HostileServer(unittest.TestCase):
     def serve(self, routes, spa=True):
         site = Site({"/": INDEX, **routes}, spa_fallback=spa)
@@ -243,7 +258,27 @@ class HostileBundles(unittest.TestCase):
 
     def test_deeply_nested_jwt_claims_are_not_claims(self):
         payload = base64.urlsafe_b64encode(b'{"a":' + b"[" * 100_000 + b"]" * 100_000 + b"}").decode().rstrip("=")
-        self.assertIsNone(detectors.jwt_claims("eyJhbGciOiJIUzI1NiJ9." + payload + "." + "s" * 43))
+        token = "eyJhbGciOiJIUzI1NiJ9." + payload + "." + "s" * 43
+        self.assertIsNone(detectors.jwt_claims(token))
+        self.assertEqual([type(c).__name__ for c in on_a_large_stack(lambda: detectors.jwt_claims(token))],
+                         ["NoneType"])                                       # CI 3.15, Linux and macOS
+        # review of this fix: a claim nested deeper than the limit must not hide the role next to it
+        hiding = base64.urlsafe_b64encode(b'{"role":"service_role","a":' + b"[" * 1500 + b"]" * 1500 + b"}").decode().rstrip("=")
+        hidden = "eyJhbGciOiJIUzI1NiJ9." + hiding + "." + "s" * 43
+        try:
+            json.loads(base64.urlsafe_b64decode(hiding + "=" * (-len(hiding) % 4)))
+            readable = True
+        except RecursionError:      # Python 3.10 (CI): this depth cannot be read at all, so the claims are lost
+            readable = False
+        if readable:
+            self.assertEqual(detectors.jwt_claims(hidden), {"role": "service_role"})
+            self.assertEqual([(h.rule, h.severity) for h in detectors.scan(f'createClient(u,"{hidden}")')],
+                             [("jwt", "critical")])
+        else:                       # N21, open and not fixed: no finding when the claims cannot be parsed
+            self.assertIsNone(detectors.jwt_claims(hidden))
+        shallow = base64.urlsafe_b64encode(b'{"role":"anon","a":[[[1]]]}').decode().rstrip("=")
+        self.assertEqual(detectors.jwt_claims("eyJhbGciOiJIUzI1NiJ9." + shallow + "." + "s" * 43),
+                         {"role": "anon", "a": [[[1]]]})
 
     def test_dense_env_prefixes_cost_one_pass(self):
         text = "VITE_ " * (2 * MB // 6) + 'const e={VITE_API_URL:"https://api.example.com"};'
@@ -329,13 +364,13 @@ class Output(unittest.TestCase):
         js = ('const db="postgres://u\x1b]0;owned\x07:' + F.password() + '@h\u202eost.example";\n'
               '//# sourceMappingURL=a.js.map\n')
         root = folder(self, {"a.js": js, "a.js.map": json.dumps(
-            {"version": 3, "sources": ["src/config\x1b[2J\n  X CRITICAL fake.ts"],
+            {"version": 3, "sources": ["src/config\x1b[2J\n  CRITICAL   fake.ts"],
              "sourcesContent": ["const password = '" + F.password() + "'"], "mappings": ""})})
         out = render([Scanner().scan_dir(root)], "info", False, io.StringIO())
         for ch in ("\x1b", "\x07", "\u202e"):
             self.assertNotIn(ch, out)
         self.assertIn("\\x1b]0;owned\\x07", out)
-        self.assertFalse([line for line in out.splitlines() if line.lstrip().startswith("X CRITICAL fake")])
+        self.assertFalse([line for line in out.splitlines() if line.lstrip().startswith("CRITICAL   fake")])
 
     def test_json_holds_no_secret_unless_asked(self):
         key, pw = F.openai(), F.password()

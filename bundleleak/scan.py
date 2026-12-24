@@ -129,7 +129,7 @@ class Scanner:
         self.report: Report | None = None
         self._by_key: dict[str, Finding] = {}
 
-    # ── findings ──────────────────────────────────────────────────────────────
+    # findings
 
     def _add(self, rule, title, severity, evidence, detail, advice, loc: Location, key: str):
         f = self._by_key.get(key)
@@ -221,7 +221,7 @@ class Scanner:
             if s.content and (not s.library or self.include_libraries):
                 self.scan_text(s.content, map_url, source=s.path, library=s.library)
 
-    # ── after collection ──────────────────────────────────────────────────────
+    # after collection
 
     def _summarise(self):
         r = self.report
@@ -262,7 +262,7 @@ class Scanner:
                           Location(v["where"], 1, 1), "nonprod-hosts")
         r.findings.sort(key=lambda f: (RANK[f.severity], f.title))
 
-    # ── build folder ──────────────────────────────────────────────────────────
+    # build folder
 
     def scan_dir(self, root: Path) -> Report:
         started = time.perf_counter()
@@ -396,7 +396,7 @@ class Scanner:
                     pass
         return None, None, ""
 
-    # ── live site ─────────────────────────────────────────────────────────────
+    # live site
 
     def scan_url(self, url: str, scope: str = "site", max_requests: int = 400, probe_maps: bool = True,
                  concurrency: int = 4, timeout: float = 15.0, headers: dict | None = None,
