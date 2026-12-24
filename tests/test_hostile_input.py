@@ -70,6 +70,21 @@ def peak_mb(fn) -> float:
         tracemalloc.stop()
 
 
+
+def on_a_large_stack(fn):
+    """fn() in a thread with a 64 MB stack, the way Linux and macOS run the main thread (8 MB and more): since
+    Python 3.14 how deep json.loads goes depends on the stack size, so CI there parsed what Windows refused."""
+    out = []
+    threading.stack_size(64 * 1024 * 1024)
+    try:
+        t = threading.Thread(target=lambda: out.append(fn()))
+        t.start()
+        t.join()
+    finally:
+        threading.stack_size(0)
+    return out
+
+
 class HostileServer(unittest.TestCase):
     def serve(self, routes, spa=True):
         site = Site({"/": INDEX, **routes}, spa_fallback=spa)
@@ -243,7 +258,18 @@ class HostileBundles(unittest.TestCase):
 
     def test_deeply_nested_jwt_claims_are_not_claims(self):
         payload = base64.urlsafe_b64encode(b'{"a":' + b"[" * 100_000 + b"]" * 100_000 + b"}").decode().rstrip("=")
-        self.assertIsNone(detectors.jwt_claims("eyJhbGciOiJIUzI1NiJ9." + payload + "." + "s" * 43))
+        token = "eyJhbGciOiJIUzI1NiJ9." + payload + "." + "s" * 43
+        self.assertIsNone(detectors.jwt_claims(token))
+        self.assertEqual([type(c).__name__ for c in on_a_large_stack(lambda: detectors.jwt_claims(token))],
+                         ["NoneType"])                                       # CI 3.15, Linux and macOS
+        # review of this fix: a claim nested deeper than the limit must not hide the role next to it
+        hiding = base64.urlsafe_b64encode(b'{"role":"service_role","a":' + b"[" * 1500 + b"]" * 1500 + b"}").decode().rstrip("=")
+        hidden = "eyJhbGciOiJIUzI1NiJ9." + hiding + "." + "s" * 43
+        self.assertEqual(detectors.jwt_claims(hidden), {"role": "service_role"})
+        self.assertEqual([(h.rule, h.severity) for h in detectors.scan(f'createClient(u,"{hidden}")')], [("jwt", "critical")])
+        shallow = base64.urlsafe_b64encode(b'{"role":"anon","a":[[[1]]]}').decode().rstrip("=")
+        self.assertEqual(detectors.jwt_claims("eyJhbGciOiJIUzI1NiJ9." + shallow + "." + "s" * 43),
+                         {"role": "anon", "a": [[[1]]]})
 
     def test_dense_env_prefixes_cost_one_pass(self):
         text = "VITE_ " * (2 * MB // 6) + 'const e={VITE_API_URL:"https://api.example.com"};'

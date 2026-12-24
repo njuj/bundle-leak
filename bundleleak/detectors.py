@@ -86,12 +86,32 @@ def redact(secret: str, keep: int = 4) -> str:
     return f"{secret[:head]}…({len(secret)})…{secret[-keep:]}"
 
 
+MAX_JSON_DEPTH = 1000   # far deeper than any real document; json.loads alone stops near 2,500 on Windows
+                        # 3.12 and, since 3.14, wherever the thread's stack runs out (much deeper elsewhere)
+
+
+def too_deep(value, limit: int = MAX_JSON_DEPTH) -> bool:
+    """More than `limit` nested lists and objects. Checked after json.loads, without recursion: since 3.14 the
+    parser's own limit depends on the C stack size, so the same input parses on Linux and fails on Windows."""
+    stack = [(value, 1)]
+    while stack:
+        v, d = stack.pop()
+        if d > limit:
+            return True
+        stack.extend((c, d + 1) for c in (v.values() if isinstance(v, dict) else v) if isinstance(c, (dict, list)))
+    return False
+
+
 def jwt_claims(token: str) -> dict | None:
     try:
         payload = token.split(".")[1]
         data = base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
         claims = json.loads(data)
-        return claims if isinstance(claims, dict) else None
+        if not isinstance(claims, dict):
+            return None
+        if too_deep(claims):    # keep the flat claims (role, iss, ...): a deep sibling must not hide a service_role
+            claims = {k: v for k, v in claims.items() if not isinstance(v, (dict, list))} or None
+        return claims
     except (IndexError, ValueError, binascii.Error, UnicodeDecodeError, RecursionError):
         return None
 
